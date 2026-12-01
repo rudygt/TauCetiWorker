@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""`tauceti-local-checks verify` through leanmr's scoped incremental check.
+
+Same arguments, output and resource signalling as `tauceti-local-checks`; anything other than an
+ordinary scoped `verify` runs the official check unchanged.
+"""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+if __name__ == "__main__":
+    directory = Path(__file__).resolve().parent
+    for candidate in (directory, directory.parent / "tauceti_worker", directory.parent):
+        if (candidate / "verification_resources.py").is_file():
+            sys.path.insert(0, str(candidate))
+            break
+    from verification_resources import RESOURCE_ERROR, clear_wait, defaults, record_wait, wait_reason
+
+    script = next(
+        path
+        for path in (directory.parent / "leanmr/fast_verify.py", directory.parent.parent / "leanmr/fast_verify.py")
+        if path.is_file()
+    )
+    if reason := wait_reason():
+        print(f"Verification deferred: {reason}; preserve work for the next round.", flush=True)
+        raise SystemExit(75)
+    defaults(os.environ)
+    with subprocess.Popen(
+        [sys.executable, str(script), *sys.argv[1:]],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1,
+    ) as child:
+        for line in child.stdout:
+            print(line, end="", flush=True)
+            if RESOURCE_ERROR.search(line):
+                record_wait("build tool could not create threads; host resource exhaustion")
+        rc = child.wait()
+    if rc == 0:
+        clear_wait()
+        raise SystemExit(0)
+    raise SystemExit(75 if wait_reason() else rc)

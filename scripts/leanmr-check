@@ -10,13 +10,13 @@ warning remains (TauCeti builds with warningAsError). Without a live session it 
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 MAX_OPEN = int(os.environ.get("LEANMR_MAX_OPEN", "2"))
-SEVERITY = {1: "error", 2: "warning", 3: "information", 4: "hint"}
 
 
 def module_name(root: Path, file: Path) -> str:
@@ -29,12 +29,8 @@ def fallback(root: Path, files: list[Path]) -> int:
     return subprocess.call(["lake", "build", *modules], cwd=root)
 
 
-def diagnostics(result: dict) -> list[dict]:
-    block = result.get("diagnostics") or {}
-    for key in ("items", "diagnostics", "all"):
-        if isinstance(block.get(key), list):
-            return block[key]
-    return (result.get("readiness") or {}).get("blocking_diagnostics") or []
+# `sync +all-diagnostics` reports each diagnostic on stderr; the JSON reply carries only counts.
+DIAGNOSTIC = re.compile(r"^beam: diagnostic (\w+) (.+?):(\d+):(\d+): (.*)$")
 
 
 def remember_open(sessions: Path, rel: str) -> list[str]:
@@ -80,14 +76,12 @@ def main(argv: list[str]) -> int:
                 return fallback(root, files)
             print(f"leanmr-check: {rel}: Lean Beam failed: {error}", file=sys.stderr)
             return 75
-        counts = {"error": 0, "warning": 0}
-        for d in diagnostics(reply["result"]):
-            severity = SEVERITY.get(d.get("severity"), "information")
-            start = (d.get("range") or {}).get("start") or {}
-            message = " / ".join(line for line in str(d.get("message", "")).splitlines() if line.strip())
-            print(f"{rel}:{start.get('line', 0) + 1}:{start.get('character', 0) + 1}: {severity}: {message}")
-            if severity in counts:
-                counts[severity] += 1
+        for line in proc.stderr.splitlines():
+            if m := DIAGNOSTIC.match(line):
+                severity, path, row, column, message = m.groups()
+                print(f"{path}:{row}:{column}: {severity}: {message}")
+        totals = (reply["result"].get("diagnostics") or {}).get("counts") or {}
+        counts = {"error": int(totals.get("error", 0)), "warning": int(totals.get("warning", 0))}
         print(f"leanmr-check: {rel}: {counts['error']} error(s), {counts['warning']} warning(s) in {elapsed:.2f}s")
         failed |= counts["error"] > 0 or counts["warning"] > 0
         for stale in remember_open(Path(sessions), rel):

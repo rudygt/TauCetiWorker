@@ -147,7 +147,7 @@ class Context:
     official: object  # TauCetiTools' local_checks module, materialized for this project
     env: dict
     work: Path
-    built: int = 0
+    build_scope: int = 0
 
     @property
     def merge_base(self) -> str:
@@ -306,7 +306,7 @@ def sources(ctx: Context) -> None:
 def build(ctx: Context) -> None:
     """Build the changed modules and their importers: every other module's inputs match the green base."""
     affected = ctx.affected_modules
-    ctx.built = len(affected)
+    ctx.build_scope = len(affected)
     if not affected:
         return
     targets = ["+" + module for module in affected] if len(affected) <= MAX_TARGETS else []
@@ -429,7 +429,7 @@ def verify(ctx: Context) -> int:
     verdict = "PASS" if code == 0 else f"FAIL (exit {code})"
     print(
         f"leanmr-verify: {verdict} in {time.monotonic() - started:.1f}s; {len(ctx.modules)} changed module(s), "
-        f"{ctx.built} built; {', '.join(timings)}",
+        f"{ctx.build_scope} in the build scope; {', '.join(timings)}",
         flush=True,
     )
     return code
@@ -445,14 +445,19 @@ def main(argv: list[str]) -> int:
     args, unknown = parser.parse_known_args(argv)
     if args.phase != "verify" or args.policy != "ordinary" or args.modules or args.lint_modules or unknown:
         run_official(argv)
-    official = import_shared("local_checks.py", "tauceti_local_checks")
+    official = None
     try:
+        official = import_shared("local_checks.py", "tauceti_local_checks")
         root = Path(os.environ.get("TAUCETI_PROJECT_ROOT") or checkout_root()).resolve()
         os.chdir(root)
         selected = official.scope(root, args.base or official.local_main(root), args.policy)
-        if selected["mode"] != "scoped":
+    except Exception:
+        selected = {"mode": "unknown"}  # the official check reports the problem with its own exit code
+    if selected["mode"] != "scoped":
+        if official is not None:
             shutil.rmtree(official.SCRIPTS, ignore_errors=True)
-            run_official(argv)
+        run_official(argv)
+    try:
         print(f"scope: {selected['mode']}: {selected['reason']}", flush=True)
         os.environ.update(TAUCETI_PROJECT_ROOT=str(root), TAUCETI_TRUSTED_SCRIPTS=str(official.SCRIPTS))
         env = dict(os.environ)

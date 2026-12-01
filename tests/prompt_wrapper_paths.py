@@ -74,6 +74,7 @@ CALL_SITES = {
         LOCAL_CHECKS="/bin/tauceti-local-checks",
         LEANMR_CHECK="/bin/leanmr-check",
         LEANMR_VERIFY="/bin/leanmr-verify",
+        LEANMR_LOOKUP="/bin/leanmr-lookup",
     ),
     "roadmap.md": dict(
         ONLY="CFSGStatement",

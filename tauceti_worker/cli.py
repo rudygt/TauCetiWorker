@@ -2087,6 +2087,7 @@ def _ensure_scripts_executable() -> None:
         "lean",
         "leanmr-check",
         "leanmr-verify",
+        "leanmr-lookup",
     ):
         p = HERE / "scripts" / f
         try:

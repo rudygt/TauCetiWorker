@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:  # annotations only; importing at runtime would invert the layer order
     from .work_units import RoundOpts, Worker
 
-from . import build_caches, leanmr_beam
+from . import build_caches, leanmr_beam, leanmr_harvest
 from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
     AUTHORING_DEFAULTS,
@@ -674,6 +674,7 @@ def local_verification(policy: str, bubble: bool = False) -> str:
                 LOCAL_CHECKS=local_checks,
                 LEANMR_CHECK=f'"{python}" "{wrapper_bin()}/leanmr-check"',
                 LEANMR_VERIFY=f'"{python}" "{wrapper_bin()}/leanmr-verify"',
+                LEANMR_LOOKUP=f'"{python}" "{wrapper_bin()}/leanmr-lookup"',
             )
         return self_tested_guidance(policy) + fill_prompt(
             HERE / "prompts" / "local-verification.md",
@@ -1232,6 +1233,7 @@ def run_agent_host(
             from .shared_mathlib import record_result
 
             record_result(env, rc)
+        leanmr_harvest.harvest_round(cwd, env, logdir, label=f"{env.get('TAUCETI_WORKER_ID', 'local')}@{time.strftime('%Y%m%dT%H%M%S')}", log=log)
         # H2: the agent's process group has been reaped, so no Lake can be writing the checkout.
         # Exit 70 is the guardian's "child lifetime cleanup incomplete": no quiescent boundary.
         if host_caches and rc == 70:

@@ -39,7 +39,7 @@ tauceti-queue = "tauceti_queue.__main__:main"
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
-packages = ["tauceti_worker", "tauceti_queue"]
+packages = ["tauceti_worker", "tauceti_queue", "leanmr"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "prompts" = "tauceti_worker/prompts"

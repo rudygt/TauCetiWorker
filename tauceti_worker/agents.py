@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:  # annotations only; importing at runtime would invert the layer order
     from .work_units import RoundOpts, Worker
 
-from . import build_caches
+from . import build_caches, leanmr_beam
 from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
     AUTHORING_DEFAULTS,
@@ -666,10 +666,19 @@ def local_verification(policy: str, bubble: bool = False) -> str:
         raise Die(f"unknown local verification scope policy {policy!r}")
     if os.environ.get("TAUCETI_VERIFY_HELPER", "0") != "1":
         python = "/usr/bin/python3" if bubble else sys.executable
+        local_checks = f'"{python}" "{wrapper_bin(bubble)}/tauceti-local-checks"'
+        if not bubble and leanmr_beam.enabled(os.environ):
+            return self_tested_guidance(policy) + fill_prompt(
+                HERE / "prompts" / "leanmr-local-verification.md",
+                SCOPE_POLICY=policy,
+                LOCAL_CHECKS=local_checks,
+                LEANMR_CHECK=f'"{python}" "{wrapper_bin()}/leanmr-check"',
+                LEANMR_VERIFY=f'"{python}" "{wrapper_bin()}/leanmr-verify"',
+            )
         return self_tested_guidance(policy) + fill_prompt(
             HERE / "prompts" / "local-verification.md",
             SCOPE_POLICY=policy,
-            LOCAL_CHECKS=f'"{python}" "{wrapper_bin(bubble)}/tauceti-local-checks"',
+            LOCAL_CHECKS=local_checks,
         )
     python = "/usr/bin/python3" if bubble else sys.executable
     helper = f'"{python}" "{wrapper_bin(bubble)}/tauceti-verify"'
@@ -1204,20 +1213,21 @@ def run_agent_host(
     with caches as prefix:
         if not cache_note:
             env.pop("TAUCETI_PR_CACHE_MISS", None)  # the convention belongs to the appendix left out
-        rc = run_agent_proc(
-            [*(prefix or []), *argv],
-            env=env,
-            cwd=cwd,
-            logdir=logdir,
-            label=f"agent-{profile.provider}",
-            provider=profile.provider,
-            cancel_event=cancel_event,
-            session_path=session_path,
-            quota_cfg=quota_cfg,
-            stdin_text=stdin_text,
-            # Before launch, after preparation: the baseline is the build state the round inherits.
-            storage=round_storage.start(cwd, env, quota_cfg),
-        )
+        with leanmr_beam.session(cwd, env, prefix, logdir, log=log):
+            rc = run_agent_proc(
+                [*(prefix or []), *argv],
+                env=env,
+                cwd=cwd,
+                logdir=logdir,
+                label=f"agent-{profile.provider}",
+                provider=profile.provider,
+                cancel_event=cancel_event,
+                session_path=session_path,
+                quota_cfg=quota_cfg,
+                stdin_text=stdin_text,
+                # Before launch, after preparation: the baseline is the build state the round inherits.
+                storage=round_storage.start(cwd, env, quota_cfg),
+            )
         if env.get("TAUCETI_SHARED_MATHLIB_KEY"):
             from .shared_mathlib import record_result
 

@@ -2085,6 +2085,8 @@ def _ensure_scripts_executable() -> None:
         "tauceti-local-checks",
         "tauceti-lean",
         "lean",
+        "leanmr-check",
+        "leanmr-verify",
     ):
         p = HERE / "scripts" / f
         try:

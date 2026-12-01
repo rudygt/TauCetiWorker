@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shutil
 import signal
 import subprocess
 import time
@@ -23,6 +24,7 @@ ROOT = "LEANMR_BEAM_ROOT"
 BINARY = "LEANMR_BEAM"
 READY_SECONDS = 90.0
 STOP_SECONDS = 30.0
+STALE_SECONDS = 7 * 3600  # longer than a round may run
 
 
 def enabled(env) -> bool:
@@ -48,6 +50,21 @@ def _private_dir(path: Path) -> Path:
     return path
 
 
+def _fresh_session_dir(state: Path) -> Path:
+    """A new session directory for this round, after removing ones older than any live round.
+
+    Beam keeps a session's record in its directory and refuses to serve there again until a
+    shutdown it requested is confirmed, so a round that died mid-shutdown would block every later
+    round sharing the directory."""
+    root = _private_dir(state / "leanmr-beam-sessions")
+    cutoff = time.time() - STALE_SECONDS
+    for old in root.iterdir():
+        with contextlib.suppress(OSError):
+            if old.is_dir() and old.stat().st_mtime < cutoff:
+                shutil.rmtree(old)
+    return _private_dir(root / f"{os.getpid()}-{time.time_ns()}")
+
+
 def _running(log: Path) -> bool:
     try:
         return '"state":"running"' in log.read_text(errors="replace")
@@ -65,7 +82,7 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
     if beam is None:
         yield None
         return
-    sessions = _private_dir(Path(env["TAUCETI_VERIFY_STATE"]) / "leanmr-beam")
+    sessions = _fresh_session_dir(Path(env["TAUCETI_VERIFY_STATE"]))
     owner_log = logdir / "leanmr-beam.log"
     owner_log.write_bytes(b"")
     base = [str(beam), "--root", str(cwd), "--session-dir", str(sessions)]
@@ -95,13 +112,16 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         for key in (SESSION, ROOT, BINARY):
             env.pop(key, None)
         if proc.poll() is None:
+            # Let the owner confirm its own shutdown; a signal before that leaves Beam's record
+            # in "shutdown unconfirmed".
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 subprocess.run([*base, "stop"], cwd=cwd, env=env, capture_output=True, timeout=STOP_SECONDS)
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=STOP_SECONDS)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
+            for sig in (None, signal.SIGTERM, signal.SIGKILL):
+                if sig is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(proc.pid, sig)
+                try:
+                    proc.wait(timeout=STOP_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue

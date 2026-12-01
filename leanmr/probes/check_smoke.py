@@ -32,21 +32,28 @@ def main() -> int:
     original = target.read_bytes()
     check = [sys.executable, str(HERE / "scripts" / "leanmr-check"), args.file]
     results = []
+    sessions_started = []
     with shared_mathlib.view(checkout, env, logdir, agents._cache_fetch) as prefix:
-        with leanmr_beam.session(checkout, env, prefix, logdir) as sessions:
-            print(f"session: {sessions}", flush=True)
-            try:
-                for label, content in (("as is", original), ("bad edit", original + BAD.encode()), ("restored", original)):
-                    target.write_bytes(content)
-                    proc = subprocess.run(
-                        [*prefix, *check], cwd=checkout, env=env, capture_output=True, text=True,
-                        pass_fds=shared_mathlib.lease_fds(env),
-                    )
-                    print(f"== {label}: exit {proc.returncode}\n{proc.stdout}{proc.stderr}", flush=True)
-                    results.append(proc.returncode)
-            finally:
-                target.write_bytes(original)
-    expected = [0, 1, 0]
+        # Two rounds in a row: the second session must start after the first one's shutdown.
+        for _ in range(2):
+            with leanmr_beam.session(checkout, env, prefix, logdir) as sessions:
+                print(f"session: {sessions}", flush=True)
+                sessions_started.append(sessions is not None)
+                try:
+                    for label, content in (("as is", original), ("bad edit", original + BAD.encode()), ("restored", original)):
+                        target.write_bytes(content)
+                        proc = subprocess.run(
+                            [*prefix, *check], cwd=checkout, env=env, capture_output=True, text=True,
+                            pass_fds=shared_mathlib.lease_fds(env),
+                        )
+                        print(f"== {label}: exit {proc.returncode}\n{proc.stdout}{proc.stderr}", flush=True)
+                        results.append(proc.returncode)
+                finally:
+                    target.write_bytes(original)
+    expected = [0, 1, 0] * 2
+    if sessions_started != [True, True]:
+        print(f"FAIL: sessions started {sessions_started}")
+        return 1
     print("PASS" if results == expected else f"FAIL: exits {results}, expected {expected}")
     return 0 if results == expected else 1
 

@@ -336,11 +336,30 @@ def compiler_arguments(args):
     return args
 
 
+def native_mathlib(env):
+    """The LD_PRELOAD list of native libraries for this view's Mathlib build, when TAUCETI_LEANMR=1.
+
+    Built by leanmr/native_mathlib.py from the C code in Mathlib's cache. Preloading them makes the
+    interpreter call compiled Mathlib code; outputs stay byte-identical to the shared cache."""
+    key = env.get("TAUCETI_SHARED_MATHLIB_KEY")
+    if env.get("TAUCETI_LEANMR") != "1" or not key or env.get("LD_PRELOAD"):
+        return None
+    import pwd
+
+    login = Path(pwd.getpwuid(os.getuid()).pw_dir)  # $HOME is the worker's isolated home here
+    try:
+        return (login / ".cache/leanmr/native" / key / "preload.txt").read_text().strip() or None
+    except OSError:
+        return None
+
+
 def exec_lean(lean, args):
     # Python ignores these at startup; Lean should inherit a normal CLI disposition.
     for name in ("SIGPIPE", "SIGXFSZ"):
         if number := getattr(signal, name, None):
             signal.signal(number, signal.SIG_DFL)
+    if preload := native_mathlib(os.environ):
+        os.environ["LD_PRELOAD"] = preload
     os.execv(str(lean), [str(lean), *compiler_arguments(args)])
 
 

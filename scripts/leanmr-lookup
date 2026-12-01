@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Ask LeanMR's lemma store whether Mathlib or TauCeti already states a theorem.
+
+usage: leanmr-lookup [--file TauCeti/X.lean] [--open NAMESPACE] 'STATEMENT'
+       leanmr-lookup --name SUBSTRING
+
+STATEMENT is a proposition (`∀ n : ℕ, 0 < n + 1`), a signature (`(n : ℕ) : 0 < n + 1`) or a whole
+theorem. It is elaborated against the imports of --file (default: import Mathlib), so write every
+variable as a binder: the file's `variable`s and `open`s do not apply (pass --open instead).
+Matching ignores binder names, implicit versus explicit binders, `>`/`≥`/`≠` spellings and
+universe names. Instance binders, argument order and universe structure must agree.
+--name searches declaration names without elaborating anything.
+
+Prints `package  declaration  module`, Mathlib first. Exit 0: found, 1: none, 2: error.
+"""
+
+import os
+import pwd
+import sys
+from pathlib import Path
+
+LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanmr/src")
+
+
+def main(argv: list[str]) -> int:
+    if not argv or any(a in ("-h", "--help") for a in argv):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    if not (LEANMR_SRC / "leanmr" / "lemma_store.py").is_file():
+        print(f"leanmr-lookup: no LeanMR lemma store at {LEANMR_SRC}; set LEANMR_SRC", file=sys.stderr)
+        return 2
+    sys.path.insert(0, str(LEANMR_SRC))
+    from leanmr.lemma_store import main as lemma_store
+
+    return lemma_store(["lookup", *argv])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

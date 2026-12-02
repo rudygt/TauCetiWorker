@@ -10,13 +10,15 @@ exactly.
 
 Pinned here:
 
-  1. A round that committed reports its committed files, from `pre..HEAD`.
+  1. A round that committed reports its committed files, from `base..HEAD`, where `base` is the
+     commit the agent started on (the PR head the round checked out), not the previous round's HEAD.
   2. A round that left the tree dirty reports that separately, including untracked files, which is
      the case a `git diff` alone would miss entirely.
   3. Both at once, for a round that committed and then kept editing.
   4. A clean round says nothing, so the log does not grow a line per round for no reason.
   5. Output is bounded, and says how many it elided.
   6. Every git failure is silent: this is a log line and must never fail a round that succeeded.
+  7. A rebase rewrites the branch: it is named, and no range is diffed from the old head.
 
 Exit 0 = all assertions hold; 1 = a mismatch.
 """
@@ -64,12 +66,12 @@ def fresh_repo(root: Path) -> Path:
     return repo
 
 
-def run(repo, pre_head):
+def run(repo, base):
     lines.clear()
     orig = tc.work_units.log
     tc.work_units.log = lambda m: lines.append(str(m))
     try:
-        tc.work_units.log_round_file_changes(types.SimpleNamespace(checkout=repo), pre_head)
+        tc.work_units.log_round_file_changes(types.SimpleNamespace(checkout=repo), base)
     finally:
         tc.work_units.log = orig
     return "\n".join(lines)
@@ -186,6 +188,40 @@ def main():
                 not tc.work_units._candidate_checkout_unchanged(cfg, candidate),
             )
             pending.unlink()
+
+            # The file list starts at the PR head the round checked out. HEAD before the round is the
+            # previous round's branch: diffing from it listed every file of two unrelated PRs.
+            branch = git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+            git(repo, "checkout", "-q", "-b", "previous-round")
+            for i in range(3):
+                (repo / f"Previous{i}.lean").write_text("x\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "the previous round's PR")
+
+            def checkout_and_commit(_w, _sv, c, _opts, _bubble):
+                git(repo, "checkout", "-q", "-B", "pr-1", c.head)
+                os.environ["TAUCETI_PUSH_EXPECT"] = c.head
+                (repo / "Fix.lean").write_text("fixed\n")
+                git(repo, "add", "-A")
+                git(repo, "commit", "-qm", "fix")
+                return 0
+
+            survey.needs_fix.actionable = [candidate]
+            logged: list[str] = []
+            with (
+                patch.dict(os.environ, {}),
+                patch.object(tc.work_units, "do_fix", side_effect=checkout_and_commit),
+                patch.object(tc.work_units, "log", side_effect=lambda m: logged.append(str(m))),
+                contextlib.suppress(tc.NoProgress),
+            ):
+                tc.work_units.run_round(worker, opts)
+            out = "\n".join(logged)
+            check(
+                "a round's file list starts at the PR head it checked out",
+                "files committed this round (1 changed)" in out and "Fix.lean" in out and "Previous0" not in out,
+            )
+            git(repo, "checkout", "-q", "-f", branch)
+            git(repo, "reset", "-q", "--hard", head)
 
         # Closing a superseded PR is progress even without a push/comment;
         # a stale merged/closed snapshot is not a new state transition.
@@ -608,13 +644,21 @@ def main():
         except Exception as e:
             check(f"a missing checkout logs nothing (raised {e!r})", False)
         try:
-            check("an unknown pre-head still reports the dirty half", "files committed" not in run(repo, "0" * 40))
+            out = run(repo, "0" * 40)
+            check("an unknown base claims nothing", "files committed" not in out and "rewritten" not in out)
         except Exception as e:
-            check(f"an unknown pre-head does not raise (raised {e!r})", False)
+            check(f"an unknown base does not raise (raised {e!r})", False)
         try:
-            check("no pre-head still works", run(repo, None) == "")
+            check("no base still works", run(repo, None) == "")
         except Exception as e:
-            check(f"no pre-head does not raise (raised {e!r})", False)
+            check(f"no base does not raise (raised {e!r})", False)
+
+        # 7) a rebase rewrites the branch: a two-dot diff from the old head would count main's changes.
+        old_head = git(repo, "rev-parse", "HEAD").stdout.strip()
+        git(repo, "commit", "--amend", "-qm", "rewritten")
+        out = run(repo, old_head)
+        check("a rewritten branch is named", "branch rewritten this round" in out)
+        check("...and no range is diffed from its old head", "files committed" not in out)
 
     # A roadmap round's PR is confirmed from the branch it published, without listing every open PR:
     # that listing is many pages on a large source and fails whenever one page does.

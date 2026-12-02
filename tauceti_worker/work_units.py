@@ -1164,7 +1164,7 @@ def _candidate_checkout_unchanged(cfg: Config, c: Candidate) -> bool:
     return status.returncode == 0 and not status.stdout.strip()
 
 
-def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
+def log_round_file_changes(cfg: Config, base: str | None) -> None:
     """Record what the round actually did to the working tree, from git rather than from the log.
 
     The transcript is not a reliable answer to "what did this round write". An agent may edit through
@@ -1174,21 +1174,30 @@ def log_round_file_changes(cfg: Config, pre_head: str | None) -> None:
     already knows exactly, so ask it.
 
     Both halves matter. A round that finished normally has committed and pushed, so its work is in
-    `pre..HEAD` and the tree is clean; a round that died mid-edit left the tree dirty and committed
+    `base..HEAD` and the tree is clean; a round that died mid-edit left the tree dirty and committed
     nothing. Reporting only one of the two would miss whichever case actually occurred.
+
+    `base` is the commit the agent started from. A range is listed only when it still leads to HEAD:
+    a rebase rewrites the branch, and a two-dot diff from the old head would count main's changes.
 
     Best effort throughout: this is a log line. Any git failure is silently nothing rather than an
     error on a round that may well have succeeded."""
 
-    def git(*args) -> str:
+    def run(*args) -> subprocess.CompletedProcess | None:
         try:
-            p = subprocess.run(["git", "-C", str(cfg.checkout), *args], capture_output=True, text=True, timeout=60)
+            return subprocess.run(["git", "-C", str(cfg.checkout), *args], capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.SubprocessError):
-            return ""
-        return p.stdout if p.returncode == 0 else ""
+            return None
 
-    committed = git("diff", "--stat", f"{pre_head}..HEAD") if pre_head else ""
+    def git(*args) -> str:
+        p = run(*args)
+        return p.stdout if p is not None and p.returncode == 0 else ""
+
+    ancestry = run("merge-base", "--is-ancestor", base, "HEAD") if base else None
+    committed = git("diff", "--stat", f"{base}..HEAD") if ancestry is not None and ancestry.returncode == 0 else ""
     dirty = [ln for ln in git("status", "--porcelain").splitlines() if ln.strip()]
+    if ancestry is not None and ancestry.returncode == 1:  # 1: not an ancestor; 128: unknown commit
+        log(f"  branch rewritten this round ({base[:12]} → {git('rev-parse', '--short=12', 'HEAD').strip()})")
     if not committed.strip() and not dirty:
         return
     if committed.strip():
@@ -1978,7 +1987,6 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         pre["require_push"] = getattr(c, "final_resolution", False) or any(
             p.number == c.pr and getattr(p, "automatic_bump", False) for p in sv.open_prs
         )
-    pre_head = _checkout_head(w.cfg) if (stage in FILE_CHANGE_STAGES and not bubble) else None
     # Receipts this round's agent left are at least this new (see self_tested_label).
     round_started = time.time()
     # Fresh candidate/claim reads can exhaust a bucket after the initial dispatch preflight.
@@ -2016,7 +2024,10 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
                 p.number == c.pr and getattr(p, "automatic_bump", False) for p in sv.open_prs
             )
     if stage in FILE_CHANGE_STAGES and not bubble:
-        log_round_file_changes(w.cfg, pre_head)
+        # From the commit the agent started on: the PR head this round checked out (its push CAS), or
+        # for authoring the main commit the checkout was reset to. HEAD before the round is the previous
+        # round's branch, and diffing from it listed the difference between two unrelated PRs.
+        log_round_file_changes(w.cfg, os.environ.get("TAUCETI_PUSH_EXPECT") or os.environ.get("TAUCETI_VERIFY_BASE"))
     # A model round that exits 0 but leaves no mark on GitHub did no real work. Usually benign: another
     # worker pushed the branch first and safe-push declined rather than clobber, or the agent chose not
     # to act. Surface it as no-progress (so the loop backs off) but say so plainly and point at the log.

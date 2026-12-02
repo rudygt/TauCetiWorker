@@ -296,6 +296,41 @@ me.cache_clear = _github_me.cache_clear
 me.cache_info = _github_me.cache_info
 
 
+# gh before 2.82.1 always asks GitHub for the retired Projects (classic) `projectCards` field, which
+# now fails, so every `gh pr edit` fails, label-only edits included. A round on an older gh does its
+# inference and then cannot update the PR it worked on (cli/cli#11983).
+GH_MIN_VERSION = (2, 82, 1)
+GH_INSTALL_URL = "https://github.com/cli/cli#installation"
+
+
+def parse_gh_version(text: str) -> tuple[int, int, int] | None:
+    """The release in `gh --version` output, or None for a dev build or unreadable output."""
+    m = re.search(r"gh version (\d+)\.(\d+)\.(\d+)", text or "")
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+def gh_version() -> tuple[int, int, int] | None:
+    """The installed gh release, or None when unknown. Reads the real gh, never the worker's proxy."""
+    gh = os.environ.get("TAUCETI_REAL_GH") or shutil.which("gh")
+    if not gh:
+        return None
+    try:
+        p = subprocess.run([gh, "--version"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_gh_version(p.stdout) if p.returncode == 0 else None
+
+
+def gh_too_old() -> tuple[int, int, int] | None:
+    """The installed gh release when it is known and older than GH_MIN_VERSION, else None."""
+    version = gh_version()
+    return version if version is not None and version < GH_MIN_VERSION else None
+
+
+def format_version(version: tuple[int, ...]) -> str:
+    return ".".join(map(str, version))
+
+
 def can_push(repo: str) -> bool | None:
     """Does the authenticated account have push (write) access to `repo`? `true`/`false` from GitHub's
     own `permissions.push`, or None when we can't tell (network/rate-limit/parse)."""
@@ -322,6 +357,48 @@ def can_push(repo: str) -> bool | None:
         return True if out == "true" else False if out == "false" else None
 
     return transport.shared_read(["permissions", repo], fetch, ttl=300)
+
+
+# GitHub rejects any push that creates or changes a file under .github/workflows/ unless the
+# credential holds the `workflow` OAuth scope. Merging main into a PR branch carries main's workflow
+# edits, so without it a conflict or fix round builds and checks its work, then cannot publish it.
+WORKFLOW_SCOPE_REFRESH = "gh auth refresh --hostname github.com --scopes workflow"
+
+
+def parse_oauth_scopes(response: str) -> frozenset[str] | None:
+    """The `X-OAuth-Scopes` header of an `gh api --include` response, or None when it is absent."""
+    for line in response.splitlines():
+        if not line.strip():
+            break  # end of the headers
+        name, sep, value = line.partition(":")
+        if sep and name.strip().lower() == "x-oauth-scopes":
+            return frozenset(s.strip() for s in value.split(",") if s.strip())
+    return None
+
+
+def token_scopes() -> frozenset[str] | None:
+    """Classic OAuth scopes GitHub reports for the active credential, or None when unknown.
+
+    Unknown covers a failed read and tokens that carry permissions instead of scopes (fine-grained
+    PATs, App tokens), which GitHub reports no scope list for. Callers must never treat None as
+    missing. Forgejo sources have no OAuth scopes, so they are always unknown."""
+    from .worker_sources import current
+
+    if current() is not None:
+        return None
+    try:
+        r = gh_run(["gh", "api", "--include", "user"])
+    except (OSError, subprocess.SubprocessError):
+        return None  # gh missing or not executable: unknown, as documented
+    if r.returncode != 0:
+        return None
+    return parse_oauth_scopes(r.stdout or "")
+
+
+def workflow_scope_missing() -> bool:
+    """True only when GitHub reports this credential's scopes and `workflow` is not among them."""
+    scopes = token_scopes()
+    return scopes is not None and "workflow" not in scopes
 
 
 def claims_repo() -> str:

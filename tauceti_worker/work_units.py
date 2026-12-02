@@ -25,6 +25,7 @@ from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
     BuildCacheWait,
+    _agy_review_model,
     _claude_review_model,
     _codex_review_model_override,
     _kiro_review_model,
@@ -47,6 +48,7 @@ from .agents import (
     run_to_logfile,
     scope_policy,
     take_last_agent_infra_failure,
+    validate_agy_model_access,
     validate_kiro_model_access,
     wrapper_bin,
 )
@@ -151,7 +153,7 @@ from .targets import (
     render_assignment,
     target_markers,
 )
-from .umbrellas import UmbrellaRound, umbrella_prompt, umbrella_scope
+from .umbrellas import UmbrellaRound, umbrella_prompt, umbrella_scope, unknown_roadmap
 from .worker_sources import pull_url as source_pull_url
 from .worker_sources import repository_url as source_repository_url
 
@@ -649,6 +651,10 @@ def round_scope(w, opts, use_fleet_focus=True, *, display=False):
         # An umbrella is an explicit choice like a pinned area, so it takes no fleet focus either:
         # the scope stays its name, and its member areas widen the survey (Survey.covers).
         w.umbrella = umbrella_round(w, opts, scope, display=display)
+        # A misspelled area must stop the round before its survey: authoring would guess the area
+        # meant while backpressure counted the misspelling and found nothing (issue 1164).
+        if w.umbrella is None and not display and (problem := unknown_roadmap(w.gh, scope)):
+            raise Die(problem)
         # A target list names its own areas, so its worker takes no fleet focus.
         if use_fleet_focus and scope in (None, "auto") and roadmap_targets() is None:
             from .fleet_capacity import roadmap_focus
@@ -1405,7 +1411,7 @@ def _host_agent_binary(stage: str, model: str) -> str | None:
     if stage == "review":
         if model in OPENROUTER_MODELS:
             return "pi"
-        return {"codex": "codex", "claude": "claude", "kiro": "kiro-cli"}.get(model)
+        return {"codex": "codex", "claude": "claude", "agy": "agy", "kiro": "kiro-cli"}.get(model)
     argv, _ = host_agent_argv("", model)
     return argv[0] if argv else None
 
@@ -1877,8 +1883,12 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     kiro_probe_profile = profile
     if stage == "review" and opts.work_model == "kiro":
         kiro_probe_profile = resolve_authoring_profile("kiro", cli_model=_kiro_review_model("kiro"))
+    agy_probe_profile = profile
+    if stage == "review" and opts.work_model == "agy":
+        agy_probe_profile = resolve_authoring_profile("agy", cli_model=_agy_review_model("agy"))
     needs_codex_probe = bool(profile and profile.provider == "codex" and profile.fallback_model)
     needs_kiro_probe = bool(kiro_probe_profile and kiro_probe_profile.provider == "kiro")
+    needs_agy_probe = bool(agy_probe_profile and agy_probe_profile.provider == "agy")
     # Preflight the host agent binary. A host round shells out to `codex`/`claude`/`pi`; if that binary
     # has slipped off the worker's PATH (an npm reinstall relocating codex is the case that bit us), the
     # review engine rejects `--reviewer codex` and do_review counts it as a PER-PR review error — so a
@@ -1887,7 +1897,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
     # would hit the identical failure, so it must not be charged to any single PR's error budget.
     # A default Codex authoring round also makes its read-only entitlement probe on the host before
     # entering Bubble, against the same mirrored subscription credential. Explicit Codex pins bypass it.
-    if not bubble or needs_codex_probe or needs_kiro_probe:
+    if not bubble or needs_codex_probe or needs_kiro_probe or needs_agy_probe:
         binname = (
             "codex"
             if needs_codex_probe
@@ -1938,6 +1948,10 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         # the exact pin before entering either backend; Kiro Auto is never a
         # fallback for an account that lacks Sol/Opus access.
         checked = validate_kiro_model_access(w.cfg, kiro_probe_profile)
+        if stage != "review":
+            opts.authoring_profile = checked
+    if needs_agy_probe:
+        checked = validate_agy_model_access(w.cfg, agy_probe_profile)
         if stage != "review":
             opts.authoring_profile = checked
     from . import shared_mathlib
@@ -2153,6 +2167,11 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             cm = _codex_review_model_override(reviewers)  # operator override; else the engine default
             claude_model = _claude_review_model(reviewers)
             km = _kiro_review_model(reviewers)
+            am = _agy_review_model(reviewers)
+            if am:
+                from . import agents as _agents
+
+                _agents._ensure_isolated_agy_auth(w.cfg.home)
             from .retention import review_workspace
 
             # A share of GitHub reviews publishes as the review App, a second GitHub identity with
@@ -2184,6 +2203,7 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
                         head,
                         *(["--claude-model", claude_model] if claude_model else []),
                         *(["--codex-model", cm] if cm else []),
+                        *(["--agy-model", am] if am else []),
                         *(["--kiro-model", km] if km else []),
                         *(["--submitted-by", review_publisher()] if app_env else []),
                     ],
@@ -3136,6 +3156,7 @@ def _do_progress_claimed(w, opts) -> int | None:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
         return None
     if rc_claim != 0:
+        # Not bounded like the other claimed work: skipping a progress report stops nothing else.
         log(
             f"progress: claim acquire errored (rc={rc_claim}) against {claim_env['CLAIM_REPO']} — skipping. "
             f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole fleet can "
@@ -3874,19 +3895,15 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
                 log(f"target {name} is claimed by another worker — trying the next")
                 continue
             if rc != 0 and claims is not None:
-                # Authoring is the most expensive work a worker does; never start it unclaimed.
+                # Authoring is the most expensive work a worker does: wait for the claim namespace,
+                # but only for the bounded time, so a long outage cannot stop the worker.
+                from . import claim_outage
                 from .config import GitHubUnavailable
-                from .constants import CLAIM_UNAVAILABLE_RETRY_S
 
-                log(
-                    f"claim acquire author/{name} errored (rc={rc}) against {claims_repo()} — deferring. "
-                    f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole "
-                    f"fleet can push to> to pick the namespace yourself."
-                )
-                raise GitHubUnavailable(
-                    f"roadmap: claim namespace {claims_repo()} unavailable",
-                    retry_at=time.time() + CLAIM_UNAVAILABLE_RETRY_S,
-                )
+                repo = claims_repo()
+                retry_at = claim_outage.defer_or_proceed(w.cfg.state, f"author/{name}", f"roadmap {name}", repo)
+                if retry_at is not None:
+                    raise GitHubUnavailable(f"roadmap: claim namespace {repo} unavailable", retry_at=retry_at)
             log(f"→ ROADMAP target: {name} ({len(offered)} eligible in {path.name})")
             return live, item
     except (GitHubError, SourceUnavailable) as e:

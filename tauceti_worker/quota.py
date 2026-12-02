@@ -1197,6 +1197,17 @@ def mirror_creds(cfg: Config) -> None:
         )
 
 
+def claude_access_fingerprint(cfg: Config) -> str | None:
+    """A digest of the Claude access token in the worker's home, never the token itself: compared
+    before and after mirror_creds, it tells whether the operator's file brought a different token."""
+    try:
+        blob = json.loads((claude_dir(cfg.home) / ".credentials.json").read_text(encoding="utf-8"))
+        token = blob["claudeAiOauth"]["accessToken"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return hashlib.sha256(token.encode()).hexdigest()[:16] if isinstance(token, str) and token else None
+
+
 def _jwt_claims(token: str | None) -> dict:
     """Best-effort decode of a JWT's payload. These tokens are read for IDENTITY ONLY — never to make
     an authorization decision — so an unparseable one degrades to "unknown account" rather than raising:

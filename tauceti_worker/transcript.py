@@ -184,6 +184,7 @@ class AgentTranscriptRenderer:
         self.saw_work = False
         self.terminal_failure_text: str | None = None
         self.terminal_failure_final = False
+        self.session_id: str | None = None  # Claude's, from its init event: what `--resume` takes
         self.compactions = 0
         self.usage: dict[str, int] = {}
         # The `status` of Claude Code's latest `rate_limit_event` (`allowed`, `allowed_warning`, or a
@@ -412,6 +413,8 @@ class AgentTranscriptRenderer:
         subtype = event.get("subtype")
         if kind == "system" and subtype == "init":
             self.active = True
+            if isinstance(event.get("session_id"), str) and event["session_id"]:
+                self.session_id = event["session_id"]
             detail = f"claude {event.get('session_id', '?')}"
             if event.get("model"):
                 detail += f" model={event['model']}"

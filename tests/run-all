@@ -120,6 +120,7 @@ RUN_STDLIB=(
   branch_claim_repo.py
   build_status_rollup.py
   bump_integration.py
+  claude_auth_resume.py
   claude_config_dir.py
   claude_keychain.py
   claude_usage_isolation.py

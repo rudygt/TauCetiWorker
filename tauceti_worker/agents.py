@@ -1217,20 +1217,33 @@ def run_agent_host(
         if not cache_note:
             env.pop("TAUCETI_PR_CACHE_MISS", None)  # the convention belongs to the appendix left out
         with leanmr_session.session(cwd, env, prefix, logdir, log=log):
-            rc = run_agent_proc(
-                [*(prefix or []), *argv],
-                env=env,
-                cwd=cwd,
-                logdir=logdir,
-                label=f"agent-{profile.provider}",
-                provider=profile.provider,
-                cancel_event=cancel_event,
-                session_path=session_path,
-                quota_cfg=quota_cfg,
-                stdin_text=stdin_text,
-                # Before launch, after preparation: the baseline is the build state the round inherits.
-                storage=round_storage.start(cwd, env, quota_cfg),
-            )
+            # Before launch, after preparation: the baseline is the build state the round inherits.
+            # A resumed session continues the same round, so it stays under the same baseline and cap.
+            storage = round_storage.start(cwd, env, quota_cfg)
+            launch, launch_stdin = argv, stdin_text
+            for resumes in range(CLAUDE_AUTH_RESUMES + 1):
+                launched_with = _claude_token(profile, env, quota_cfg)
+                rc = run_agent_proc(
+                    [*(prefix or []), *launch],
+                    env=env,
+                    cwd=cwd,
+                    logdir=logdir,
+                    label=f"agent-{profile.provider}",
+                    provider=profile.provider,
+                    cancel_event=cancel_event,
+                    session_path=session_path,
+                    quota_cfg=quota_cfg,
+                    stdin_text=launch_stdin,
+                    storage=storage,
+                )
+                if resumes == CLAUDE_AUTH_RESUMES:
+                    break
+                session = _session_after_revoked_token(launched_with, quota_cfg)
+                if session is None:
+                    break
+                log(f"claude: OAuth token revoked mid-round; resuming session {session} with the operator's new token")
+                launch, _, launch_stdin = host_agent_launch(CLAUDE_AUTH_RESUME_PROMPT, profile)
+                launch = [*launch, "--resume", session]
         if env.get("TAUCETI_SHARED_MATHLIB_KEY"):
             from .shared_mathlib import record_result
 
@@ -1336,6 +1349,56 @@ def classify_agent_failure(text: str) -> str | None:
     ):
         return "provider subscription limit reached"
     return None
+
+
+# Claude Code gives up on a turn it cannot authenticate after two retries ("Failed to authenticate:
+# OAuth token revoked", `API Error: 401`) and exits with the round's edits uncommitted, which the next
+# round's checkout discards. On a subscription worker the usual cause is another client of the
+# operator's account refreshing it: the refresh revokes the token this round launched with and writes
+# its successor to the operator's credential file, which mirror_creds copies into the worker's home.
+# The session itself is intact, so it resumes with the new token instead of starting the work again.
+_CLAUDE_TOKEN_LOST_RE = re.compile(r"API Error:\s*401\b|OAuth token (?:has been )?revoked|authentication_failed", re.I)
+CLAUDE_AUTH_RESUMES = 2
+CLAUDE_AUTH_WAIT_SECONDS = 120.0
+CLAUDE_AUTH_RESUME_PROMPT = (
+    "Your previous turn stopped because the API rejected the OAuth token: another client refreshed it. "
+    "The worker has installed the new token. Continue the same task from where you stopped. Your "
+    "working-tree changes are still in place; check `git status` and your last verification first."
+)
+
+
+def _claude_token(profile: AuthoringProfile, env: dict, quota_cfg) -> str | None:
+    """The fingerprint of the token a Claude subscription run launches with, or None when a revoked
+    token cannot be replaced from here (another provider, API billing, no worker home)."""
+    if profile.provider != "claude" or env.get("TAUCETI_CLAUDE_BILLING") == "api" or quota_cfg is None:
+        return None
+    from .quota import claude_access_fingerprint
+
+    return claude_access_fingerprint(quota_cfg)
+
+
+def _session_after_revoked_token(launched_with: str | None, quota_cfg) -> str | None:
+    """The session to resume when the last run lost its token and the operator's file now holds another.
+
+    Waits up to CLAUDE_AUTH_WAIT_SECONDS for the refresh to land in that file. A token the operator's
+    file still holds was revoked for some other reason (a logout), and resuming would fail the same way."""
+    run = _LAST_AGENT_RUN or {}
+    if launched_with is None or not run.get("session"):
+        return None
+    if not _CLAUDE_TOKEN_LOST_RE.search(run.get("terminal_failure") or ""):
+        return None
+    from .quota import claude_access_fingerprint, mirror_creds
+
+    deadline = time.monotonic() + CLAUDE_AUTH_WAIT_SECONDS
+    while True:
+        mirror_creds(quota_cfg)
+        current = claude_access_fingerprint(quota_cfg)
+        if current is not None and current != launched_with:
+            return run["session"]
+        if time.monotonic() >= deadline:
+            log(f"claude: OAuth token revoked mid-round and no new token arrived in {CLAUDE_AUTH_WAIT_SECONDS:.0f}s")
+            return None
+        time.sleep(10)
 
 
 # The classification of the most recent agent subprocess this round, or None. A round runs exactly one
@@ -1549,6 +1612,7 @@ def run_agent_proc(
             "rc": rc,
             "saw_work": renderer.saw_work,
             "terminal_failure": renderer.terminal_failure_text,
+            "session": renderer.session_id,
             "rate_limit_status": renderer.rate_limit_status,
             "usage": dict(renderer.usage),
             "tail": list(tail)[-6:],  # the guardian's fixed diagnostic when the executable cannot start

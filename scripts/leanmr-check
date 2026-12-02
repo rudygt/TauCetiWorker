@@ -1,91 +1,77 @@
 #!/usr/bin/env python3
-"""Re-check edited Lean files against the round's warm Lean Beam session.
+"""Re-check edited Lean files against the round's warm LeanMR session.
 
 usage: leanmr-check FILE.lean [FILE.lean ...]
 
 Prints `file:line:col: severity: message` for every diagnostic and exits 1 when any error or
-warning remains (TauCeti builds with warningAsError). Without a live session it runs
-`lake build` on the same modules instead.
+warning remains (TauCeti builds with warningAsError). The session elaborates a file again only
+from its first edited command, or only the edited proof when its statement is unchanged. Without a
+live session, or when the session cannot check a file, it runs `lake build` on those modules.
 """
 
-import json
 import os
-import re
+import pwd
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-MAX_OPEN = int(os.environ.get("LEANMR_MAX_OPEN", "2"))
+LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanmr/src")
+TIMEOUT = float(os.environ.get("LEANMR_CHECK_TIMEOUT", "600"))
 
 
-def module_name(root: Path, file: Path) -> str:
-    return ".".join(file.resolve().relative_to(root).with_suffix("").parts)
-
-
-def fallback(root: Path, files: list[Path]) -> int:
-    modules = [module_name(root, f) for f in files]
-    print(f"leanmr-check: no live Lean Beam session; running lake build {' '.join(modules)}", flush=True)
-    return subprocess.call(["lake", "build", *modules], cwd=root)
-
-
-# `sync +all-diagnostics` reports each diagnostic on stderr; the JSON reply carries only counts.
-DIAGNOSTIC = re.compile(r"^beam: diagnostic (\w+) (.+?):(\d+):(\d+): (.*)$")
-
-
-def remember_open(sessions: Path, rel: str) -> list[str]:
-    """Most-recently-checked files first; returns the ones to close so at most MAX_OPEN stay warm."""
-    path = sessions / "leanmr-open.json"
+def relative(root: Path, file: Path) -> str:
     try:
-        order = [p for p in json.loads(path.read_text()) if p != rel]
-    except (OSError, ValueError):
-        order = []
-    order.insert(0, rel)
-    path.write_text(json.dumps(order[:MAX_OPEN]))
-    return order[MAX_OPEN:]
+        return file.resolve().relative_to(root).as_posix()
+    except ValueError:
+        return str(file)
+
+
+def fallback(root: Path, files: list[Path], why: str) -> int:
+    modules = [".".join(Path(relative(root, f)).with_suffix("").parts) for f in files]
+    print(f"leanmr-check: {why}; running lake build {' '.join(modules)}", flush=True)
+    return subprocess.call(["lake", "build", *modules], cwd=root)
 
 
 def main(argv: list[str]) -> int:
     if not argv or any(a in ("-h", "--help") for a in argv):
         print(__doc__.strip())
         return 0 if argv else 2
-    sessions = os.environ.get("LEANMR_BEAM_SESSION")
-    root = Path(os.environ.get("LEANMR_BEAM_ROOT") or os.getcwd()).resolve()
+    root = Path(os.environ.get("LEANMR_ROOT") or os.getcwd()).resolve()
     files = [Path(a) if Path(a).is_absolute() else (Path.cwd() / a) for a in argv]
     missing = [str(f) for f in files if not f.is_file()]
     if missing:
         print(f"leanmr-check: no such file: {', '.join(missing)}", file=sys.stderr)
         return 2
-    beam = os.environ.get("LEANMR_BEAM")
-    if not (sessions and beam):
-        return fallback(root, files)
-    base = [beam, "--root", str(root), "--session-dir", sessions]
+    sessions = os.environ.get("LEANMR_SESSION_DIR")
+    if not sessions or not (LEANMR_SRC / "leanmr" / "file_session.py").is_file():
+        return fallback(root, files, "no live LeanMR session")
+    sys.path.insert(0, str(LEANMR_SRC))
+    from leanmr.file_session import session_rpc
+
     failed = False
-    for file in files:
-        rel = file.resolve().relative_to(root).as_posix()
+    for i, file in enumerate(files):
+        rel = relative(root, file)
         started = time.monotonic()
-        proc = subprocess.run([*base, "sync", rel, "+all-diagnostics"], cwd=root, capture_output=True, text=True)
-        elapsed = time.monotonic() - started
         try:
-            reply = json.loads(proc.stdout.strip().splitlines()[-1])
-        except (IndexError, ValueError):
-            reply = {}
-        if not reply.get("ok"):
-            error = (reply.get("error") or {}).get("code") or proc.stderr.strip()[-300:]
-            if error in ("noLiveSession", "setupError"):
-                return fallback(root, files)
-            print(f"leanmr-check: {rel}: Lean Beam failed: {error}", file=sys.stderr)
-            return 75
-        for line in proc.stderr.splitlines():
-            if m := DIAGNOSTIC.match(line):
-                severity, path, row, column, message = m.groups()
-                print(f"{path}:{row}:{column}: {severity}: {message}")
-        totals = (reply["result"].get("diagnostics") or {}).get("counts") or {}
-        counts = {"error": int(totals.get("error", 0)), "warning": int(totals.get("warning", 0))}
+            res = session_rpc(Path(sessions), {"op": "check", "file_path": str(file.resolve()), "timeout": TIMEOUT}, TIMEOUT + 60)
+        except (OSError, ValueError) as exc:
+            res = {"error": f"session unavailable ({exc})"}
+        elapsed = time.monotonic() - started
+        if res.get("status") == "timeout":
+            print(f"leanmr-check: {rel}: timed out after {TIMEOUT:.0f}s", file=sys.stderr)
+            failed = True
+            continue
+        if "diagnostics" not in res:
+            rc = fallback(root, files[i:], f"LeanMR could not check {rel}: {str(res.get('error'))[:300]}")
+            return rc or (1 if failed else 0)
+        counts = {"error": 0, "warning": 0}
+        for d in res["diagnostics"]:
+            print(f"{rel}:{d['line']}:{d['col']}: {d['severity']}: {d['message']}")
+            if d["severity"] in counts:
+                counts[d["severity"]] += 1
         print(f"leanmr-check: {rel}: {counts['error']} error(s), {counts['warning']} warning(s) in {elapsed:.2f}s")
         failed |= counts["error"] > 0 or counts["warning"] > 0
-        for stale in remember_open(Path(sessions), rel):
-            subprocess.run([*base, "close", stale], cwd=root, capture_output=True)
     return 1 if failed else 0
 
 

@@ -8,18 +8,13 @@ provenance. Theorems the agent wrote and later dropped are only kept if the buil
 from __future__ import annotations
 
 import os
-import pwd
 import subprocess
 import sys
 from pathlib import Path
 
-from .leanmr_beam import enabled
+from .leanmr_session import enabled, leanmr_src
 
 TIMEOUT_SECONDS = 300.0
-
-
-def leanmr_src() -> Path:
-    return Path(os.environ.get("LEANMR_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanmr/src")
 
 
 def harvest_round(cwd: Path, env: dict, logdir: Path, label: str, log=print) -> None:

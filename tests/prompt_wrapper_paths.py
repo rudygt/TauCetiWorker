@@ -73,6 +73,8 @@ CALL_SITES = {
         SCOPE_POLICY="ordinary",
         LOCAL_CHECKS="/bin/tauceti-local-checks",
         LEANMR_CHECK="/bin/leanmr-check",
+        LEANMR_GOALS="/bin/leanmr-goals",
+        LEANMR_TRY="/bin/leanmr-try",
         LEANMR_VERIFY="/bin/leanmr-verify",
         LEANMR_LOOKUP="/bin/leanmr-lookup",
     ),

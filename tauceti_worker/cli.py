@@ -2086,6 +2086,8 @@ def _ensure_scripts_executable() -> None:
         "tauceti-lean",
         "lean",
         "leanmr-check",
+        "leanmr-goals",
+        "leanmr-try",
         "leanmr-verify",
         "leanmr-lookup",
     ):

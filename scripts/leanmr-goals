@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Show the proof goals at a tactic line, from the round's warm LeanMR session.
+
+usage: leanmr-goals FILE.lean LINE [COL]
+
+Prints the goals before the tactic at LINE (the first one on the line, or the one at COL) of FILE
+as it is on disk, and the goals after it. Exit 0 with goals, 1 when there are none to show (LINE
+holds no tactic, or the request failed), 2 on a usage or session error.
+"""
+
+import os
+import pwd
+import sys
+from pathlib import Path
+
+LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanmr/src")
+TIMEOUT = float(os.environ.get("LEANMR_GOALS_TIMEOUT", "300"))
+
+
+def show(title: str, goals: list[str]) -> None:
+    print(f"{title}: {len(goals) or 'none'}")
+    for i, goal in enumerate(goals, 1):
+        if len(goals) > 1:
+            print(f"--- goal {i}/{len(goals)} ---")
+        print(goal)
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) not in (2, 3) or any(a in ("-h", "--help") for a in argv):
+        print(__doc__.strip())
+        return 0 if any(a in ("-h", "--help") for a in argv) else 2
+    file = Path(argv[0]).resolve()
+    if not file.is_file():
+        print(f"leanmr-goals: no such file: {argv[0]}", file=sys.stderr)
+        return 2
+    sessions = os.environ.get("LEANMR_SESSION_DIR")
+    if not sessions or not (LEANMR_SRC / "leanmr" / "file_session.py").is_file():
+        print("leanmr-goals: no live LeanMR session in this round", file=sys.stderr)
+        return 2
+    sys.path.insert(0, str(LEANMR_SRC))
+    from leanmr.file_session import session_rpc
+
+    req = {"op": "goals", "file_path": str(file), "line": int(argv[1]),
+           "col": int(argv[2]) if len(argv) == 3 else None, "timeout": TIMEOUT}
+    try:
+        res = session_rpc(Path(sessions), req, TIMEOUT + 60)
+    except (OSError, ValueError) as exc:
+        print(f"leanmr-goals: LeanMR session unavailable ({exc})", file=sys.stderr)
+        return 2
+    rel = res.get("rel_path") or argv[0]
+    if not res.get("ok"):
+        print(f"leanmr-goals: {res.get('error') or 'no goals'}", file=sys.stderr)
+        return 1
+    tactic = (res.get("tactic") or "").splitlines()[0] if res.get("tactic") else "?"
+    print(f"{rel}:{res.get('line')}:{res.get('col')}: {tactic}")
+    show("goals before", res.get("goals_before") or [])
+    if not res.get("is_sorry"):
+        show("goals after", res.get("goals_after") or [])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

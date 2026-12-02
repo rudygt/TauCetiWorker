@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Try a tactic in place of the one at a line, without editing the file, in the round's LeanMR session.
+
+usage: leanmr-try FILE.lean LINE 'TACTIC' [COL]
+
+Runs TACTIC on the goals before the tactic at LINE (the first one on the line, or the one at COL) of
+FILE as it is on disk. Prints whether it closes those goals (a proof that closes the whole theorem
+also passes the kernel), the goals it leaves, or its errors as `file:line:col: severity: message`.
+Exit 0 when the tactic ran without errors, 1 when it failed, 2 on a usage or session error.
+"""
+
+import os
+import pwd
+import sys
+from pathlib import Path
+
+LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanmr/src")
+TIMEOUT = float(os.environ.get("LEANMR_TRY_TIMEOUT", "60"))
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) not in (3, 4) or any(a in ("-h", "--help") for a in argv):
+        print(__doc__.strip())
+        return 0 if any(a in ("-h", "--help") for a in argv) else 2
+    file = Path(argv[0]).resolve()
+    if not file.is_file():
+        print(f"leanmr-try: no such file: {argv[0]}", file=sys.stderr)
+        return 2
+    sessions = os.environ.get("LEANMR_SESSION_DIR")
+    if not sessions or not (LEANMR_SRC / "leanmr" / "file_session.py").is_file():
+        print("leanmr-try: no live LeanMR session in this round", file=sys.stderr)
+        return 2
+    sys.path.insert(0, str(LEANMR_SRC))
+    from leanmr.file_session import session_rpc
+
+    req = {"op": "try", "file_path": str(file), "line": int(argv[1]), "tactic": argv[2],
+           "col": int(argv[3]) if len(argv) == 4 else None, "timeout": TIMEOUT}
+    try:
+        res = session_rpc(Path(sessions), req, TIMEOUT + 300)
+    except (OSError, ValueError) as exc:
+        print(f"leanmr-try: LeanMR session unavailable ({exc})", file=sys.stderr)
+        return 2
+    rel = res.get("rel_path") or argv[0]
+    for d in res.get("diagnostics") or []:
+        print(f"{rel}:{d['line']}:{d['col']}: {d['severity']}: {d['message']}")
+    status = res.get("status")
+    if status == "proved":
+        print(f"leanmr-try: closes the goals at {rel}:{res.get('line')}")
+        return 0
+    if status == "ok":
+        goals = res.get("goals_after") or []
+        print(f"leanmr-try: {len(goals)} goal(s) left")
+        for i, goal in enumerate(goals, 1):
+            if len(goals) > 1:
+                print(f"--- goal {i}/{len(goals)} ---")
+            print(goal)
+        return 0
+    if status == "timeout":
+        print(f"leanmr-try: timed out after {TIMEOUT:.0f}s", file=sys.stderr)
+        return 1
+    reason = res.get("error") or (f"proof check: {res['proof_status']}" if res.get("proof_status") else "")
+    print(f"leanmr-try: failed{': ' + reason if reason else ''}", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

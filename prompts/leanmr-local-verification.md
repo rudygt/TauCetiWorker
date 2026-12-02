@@ -3,11 +3,23 @@
 Iterate with the round's warm Lean session: after each edit, run
 `__LEANMR_CHECK__ <File.lean>` for each file you edited (for example
 `__LEANMR_CHECK__ TauCeti/Topology/CompactOpen.lean`). It re-checks the file against its already
-built imports, usually in about a second, and prints `file:line:col: severity: message` lines.
-Warnings count as failures because TauCeti builds with `warningAsError`. Without a live session it
-falls back to `lake build` on the same modules. When you change a statement, name or instance other
-modules use, run `lake build` on that module first, then check the modules that import it
-(`grep -rl "import TauCeti.Topology.CompactOpen" TauCeti`).
+built imports and prints `file:line:col: severity: message` lines. It elaborates again only from
+your first edited declaration, and only the edited proof when you keep its statement, so an edit
+at the end of a file checks in well under a second and an edit inside one proof costs about as
+long as that proof. Warnings count as failures because TauCeti builds with `warningAsError`.
+Without a live session it falls back to `lake build` on the same modules. When you change a
+statement, name or instance other modules use, run `lake build` on that module first, then check
+the modules that import it (`grep -rl "import TauCeti.Topology.CompactOpen" TauCeti`).
+
+To work on one proof step, ask the session instead of editing and re-checking:
+`__LEANMR_GOALS__ <File.lean> <LINE>` prints the goals before and after the tactic on that line,
+and `__LEANMR_TRY__ <File.lean> <LINE> '<tactic>'` runs a tactic in place of that one, from the
+same goals, without changing the file (for example
+`__LEANMR_TRY__ TauCeti/Topology/CompactOpen.lean 42 'simp [hx]; ring'`). It prints whether the
+tactic closes those goals, the goals it leaves, or its errors at file positions. Put `sorry` where
+a step is missing, run `__LEANMR_CHECK__` once, then use goals and try on that line. Both read the
+file as it is on disk; in the declaration you last edited and checked they answer in about a tenth
+of a second. Edit the file with the tactic that works, then run `__LEANMR_CHECK__` again.
 
 Before you write a declaration, and again when you review your diff for Mathlib and Tau Ceti
 duplicates, ask the lemma store whether the statement already exists:

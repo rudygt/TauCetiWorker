@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:  # annotations only; importing at runtime would invert the layer order
     from .work_units import RoundOpts, Worker
 
-from . import build_caches, leanmr_beam, leanmr_harvest
+from . import build_caches, leanmr_harvest, leanmr_session
 from .config import Config, Die, GitHubUnavailable, NoProgress, log, warn_red
 from .constants import (
     AUTHORING_DEFAULTS,
@@ -667,12 +667,14 @@ def local_verification(policy: str, bubble: bool = False) -> str:
     if os.environ.get("TAUCETI_VERIFY_HELPER", "0") != "1":
         python = "/usr/bin/python3" if bubble else sys.executable
         local_checks = f'"{python}" "{wrapper_bin(bubble)}/tauceti-local-checks"'
-        if not bubble and leanmr_beam.enabled(os.environ):
+        if not bubble and leanmr_session.enabled(os.environ):
             return self_tested_guidance(policy) + fill_prompt(
                 HERE / "prompts" / "leanmr-local-verification.md",
                 SCOPE_POLICY=policy,
                 LOCAL_CHECKS=local_checks,
                 LEANMR_CHECK=f'"{python}" "{wrapper_bin()}/leanmr-check"',
+                LEANMR_GOALS=f'"{python}" "{wrapper_bin()}/leanmr-goals"',
+                LEANMR_TRY=f'"{python}" "{wrapper_bin()}/leanmr-try"',
                 LEANMR_VERIFY=f'"{python}" "{wrapper_bin()}/leanmr-verify"',
                 LEANMR_LOOKUP=f'"{python}" "{wrapper_bin()}/leanmr-lookup"',
             )
@@ -1214,7 +1216,7 @@ def run_agent_host(
     with caches as prefix:
         if not cache_note:
             env.pop("TAUCETI_PR_CACHE_MISS", None)  # the convention belongs to the appendix left out
-        with leanmr_beam.session(cwd, env, prefix, logdir, log=log):
+        with leanmr_session.session(cwd, env, prefix, logdir, log=log):
             rc = run_agent_proc(
                 [*(prefix or []), *argv],
                 env=env,

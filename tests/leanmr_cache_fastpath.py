@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -132,6 +133,36 @@ class TestExpandedCacheFastpath(unittest.TestCase):
         self.assertTrue(expanded_cache.try_fastpath(self.repo, dict(self.base_env), now=1105.0))
         (self.private / "outputs/TauCeti/abc.json").unlink()
         self.assertFalse(expanded_cache.try_fastpath(self.repo, dict(self.base_env), now=1105.0))
+
+    def test_receipt_waits_for_the_background_expansion(self) -> None:
+        """A preparation that left archives expanding while the agent works earns its receipt only when
+        that expansion completes, and the receipt names the commit prepared, not the agent's."""
+        rec_env = {**self.base_env, "TAUCETI_PR_CACHE_INSTALLED": "1"}
+        release = threading.Event()
+        expanded_cache._start_background(lambda: release.wait(30))
+        self.addCleanup(expanded_cache.join_background)
+        self.addCleanup(release.set)
+        expanded_cache.record_fastpath(self.repo, rec_env, report={"hits": 10}, now=1000.0)
+        self.assertFalse(expanded_cache.try_fastpath(self.repo, dict(self.base_env), now=1005.0))
+        (self.repo / "agent.lean").write_text("-- the agent's work\n")
+        self._git("add", "agent.lean")
+        self._git("commit", "-qm", "agent")
+        release.set()
+        expanded_cache.join_background()
+        self._git("reset", "-q", "--hard", self.head)  # the next round starts from the prepared commit
+        self.assertTrue(expanded_cache.try_fastpath(self.repo, dict(self.base_env), now=1010.0))
+
+        receipt = next((self.pool / "status").glob("fastpath-*.json"))
+        receipt.unlink()
+
+        def fail():
+            raise RuntimeError("helper crashed")
+
+        expanded_cache._start_background(fail)
+        expanded_cache.record_fastpath(self.repo, rec_env, report={"hits": 10}, now=1020.0)
+        expanded_cache.join_background()
+        self.assertFalse(receipt.exists())
+        self.assertFalse(expanded_cache.try_fastpath(self.repo, dict(self.base_env), now=1025.0))
 
 
 if __name__ == "__main__":

@@ -1371,6 +1371,7 @@ def boundary(checkout, env, *, phase, prefix=()):
         report = {}
         if marker.exists():
             log("canonical store (prepare): the last round on this tree was interrupted; relinking before the agent")
+            expanded_cache.join_background()  # its sweep must not race hydration of the private store
             report = _logged(
                 phase,
                 lambda: relink(checkout, private_store, pool, env=env, sweep_private=True, delete_setup=True),

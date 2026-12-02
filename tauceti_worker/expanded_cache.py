@@ -21,6 +21,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -570,21 +571,32 @@ def expand(
     deadline=None,
     ci_outputs=None,
     remembered=None,
+    selected=None,
+    publish=True,
 ):
     """Expand and hydrate every selected archive, or raise: partial hydration is not a fallback.
 
     Entry locks held by another round are waited for: their holder is publishing or reading an
     entry this round needs, and a dead holder releases its lock. Only an explicit ``deadline``
-    (tests) bounds the wait; the round's hard cap bounds it otherwise."""
-    grouped = {}
-    foreign = foreign_inputs(download, cwd)
-    report["foreign_toolchain"] = len(foreign)
-    for input_hash, archive in entries(download, manifest):
-        if input_hash not in foreign:
-            grouped.setdefault(archive, []).append(input_hash)
-    pending = [(inputs, archive) for archive, inputs in grouped.items()]
+    (tests) bounds the wait; the round's hard cap bounds it otherwise.
+
+    With ``publish=False`` only archives some round already expanded are hydrated, and the
+    ``(input hashes, archive)`` pairs still to expand are returned; ``selected`` takes such a list
+    back. Until then those inputs keep the archive mapping `transfer` wrote, which Lake restores
+    by unpacking a private copy that the round-end canonical store relinks."""
+    if selected is None:
+        grouped = {}
+        foreign = foreign_inputs(download, cwd)
+        report["foreign_toolchain"] = len(foreign)
+        for input_hash, archive in entries(download, manifest):
+            if input_hash not in foreign:
+                grouped.setdefault(archive, []).append(input_hash)
+        pending = [(inputs, archive) for archive, inputs in grouped.items()]
+    else:
+        pending = list(selected)
+    deferred = []
     if not pending:
-        return
+        return deferred
     deadline = math.inf if deadline is None else deadline
     program = None
     lean_prefix = None
@@ -632,6 +644,9 @@ def expand(
             except BlockingIOError:
                 raise Unavailable("expansion entries still locked at the preparation deadline") from None
             if not missing and not unusable:
+                continue
+            if not publish:
+                deferred += [(input_hash, archive) for input_hash, archive, *_ in missing + unusable]
                 continue
             try:
                 # Another publisher is useful work: wait for it, then hydrate its entry.
@@ -752,8 +767,9 @@ def expand(
                     )
                     report["expanded"] += 1
                     completed += 1
-    if completed != len(pending):
+    if completed + len(deferred) != len(pending):
         raise Unavailable(f"expanded {completed} of {len(pending)} selected archives")
+    return deferred
 
 
 def transfer(download, private, seeded=(), *, manifest=None, private_mappings=None, guard=None, remembered=None):
@@ -867,12 +883,17 @@ def drop_disagreeing_traces(checkout, ci_outputs, report, *, guard=None):
 
 
 @contextlib.contextmanager
-def preparation(cwd, env, *, refetch=None, report=None):
+def preparation(cwd, env, *, refetch=None, report=None, background=False):
     """Use fresh CI metadata, reusing existing archive bytes without trusting agent mappings.
 
     Every failure after the operator opt-out raises `Unavailable`: a round that silently kept
     private copies would undo the one-copy-per-host invariant. `CorruptArchive` refetches once.
+
+    With ``background``, archives no round has expanded yet (most of them when main has moved)
+    are expanded on a thread after the context exits, while the agent works; `join_background`
+    waits for it, and a failure there is logged and leaves no fast-path receipt.
     """
+    join_background()  # one preparation at a time per private store
     if env.get("TAUCETI_SHARED_ARTIFACTS", "1") == "0" or not env.get("LAKE_CACHE_DIR"):
         yield env
         return
@@ -894,11 +915,12 @@ def preparation(cwd, env, *, refetch=None, report=None):
     deadline = None  # wait for entry locks: see expand()
     report = {} if report is None else report
     report.update(hits=0, expanded=0)
-    with temporary as tmp, contextlib.ExitStack() as leases:
+    with contextlib.ExitStack() as owned:
+        tmp = owned.enter_context(temporary)
         try:
             # A shared lease: rounds whose download names share a lock shard never exclude each
             # other, while collection (an exclusive, non-blocking attempt) still skips the tree.
-            leases.enter_context(_flock(lock_path(pool, "download-" + Path(tmp).name), deadline=math.inf, shared=True))
+            owned.enter_context(_flock(lock_path(pool, "download-" + Path(tmp).name), deadline=math.inf, shared=True))
         except OSError as error:
             raise Unavailable(f"expanded cache download lock unavailable: {error}") from error
         download = Path(tmp)
@@ -975,74 +997,111 @@ def preparation(cwd, env, *, refetch=None, report=None):
                     for old in revisions[64:]:
                         old.unlink(missing_ok=True)  # Revision maps: metadata, not build outputs.
             if ready and env.get("LAKE_ARTIFACT_CACHE", "1").lower() not in ("0", "false", "off"):
-                try:
-                    try:
-                        with measured(report, "expand_hydrate"):
-                            expand(
-                                download,
-                                private,
-                                cwd,
-                                warm_env,
-                                pool,
-                                report,
-                                manifest=manifest,
-                                private_mappings=private_mappings,
-                                deadline=deadline,
-                                ci_outputs=ci_outputs,
-                                remembered=remembered,
-                            )
-                    except CorruptArchive as error:
-                        # A stale local .ltar must not poison every future round. Detach
-                        # the known-bad candidate and let the existing downloader repair it.
-                        (download / "artifacts" / error.name).unlink(missing_ok=True)  # Our download.
-                        from .canonical_store import Guard
 
-                        alias = private / "artifacts" / error.name
-                        with contextlib.suppress(FileNotFoundError):
-                            if not Guard().unlink(alias, alias.lstat(), recent_ok=True):
-                                raise Unavailable(f"corrupt archive {alias} is in use; not removing it") from error
-                        if refetch is None:
-                            raise
-                        with measured(report, "refetch"):
-                            refetch(warm_env)
-                        with measured(report, "manifest"):
-                            manifest = mappings(download)
-                            report["mappings"] = len(manifest)
-                        with measured(report, "transfer"):
-                            transfer(
-                                download,
-                                private,
-                                seeded,
-                                manifest=manifest,
-                                private_mappings=private_mappings,
-                                remembered=remembered,
-                            )
-                        with measured(report, "expand_hydrate"):
-                            expand(
-                                download,
-                                private,
-                                cwd,
-                                warm_env,
-                                pool,
-                                report,
-                                manifest=manifest,
-                                private_mappings=private_mappings,
-                                deadline=deadline,
-                                ci_outputs=ci_outputs,
-                                remembered=remembered,
-                            )
-                    with measured(report, "ci_disagreeing"):
-                        drop_disagreeing_traces(cwd, ci_outputs, report)
-                except Unavailable:
-                    raise
-                except Exception as error:
-                    # Partial hydration would leave Lake unpacking private copies (case b).
-                    raise Unavailable(f"expanded cache preparation failed: {type(error).__name__}: {error}") from error
-                finally:
+                def expanded(selected, publish):
+                    """`expand`, then drop checkout traces CI disagrees with; returns what is left to expand."""
+                    nonlocal manifest
+                    try:
+                        try:
+                            with measured(report, "expand_hydrate"):
+                                left = expand(
+                                    download,
+                                    private,
+                                    cwd,
+                                    warm_env,
+                                    pool,
+                                    report,
+                                    manifest=manifest,
+                                    private_mappings=private_mappings,
+                                    deadline=deadline,
+                                    ci_outputs=ci_outputs,
+                                    remembered=remembered,
+                                    selected=selected,
+                                    publish=publish,
+                                )
+                        except CorruptArchive as error:
+                            # A stale local .ltar must not poison every future round. Detach
+                            # the known-bad candidate and let the existing downloader repair it.
+                            (download / "artifacts" / error.name).unlink(missing_ok=True)  # Our download.
+                            from .canonical_store import Guard
+
+                            alias = private / "artifacts" / error.name
+                            with contextlib.suppress(FileNotFoundError):
+                                if not Guard().unlink(alias, alias.lstat(), recent_ok=True):
+                                    raise Unavailable(f"corrupt archive {alias} is in use; not removing it") from error
+                            if refetch is None:
+                                raise
+                            with measured(report, "refetch"):
+                                refetch(warm_env)
+                            with measured(report, "manifest"):
+                                manifest = mappings(download)
+                                report["mappings"] = len(manifest)
+                            with measured(report, "transfer"):
+                                transfer(
+                                    download,
+                                    private,
+                                    seeded,
+                                    manifest=manifest,
+                                    private_mappings=private_mappings,
+                                    remembered=remembered,
+                                )
+                            with measured(report, "expand_hydrate"):
+                                left = expand(
+                                    download,
+                                    private,
+                                    cwd,
+                                    warm_env,
+                                    pool,
+                                    report,
+                                    manifest=manifest,
+                                    private_mappings=private_mappings,
+                                    deadline=deadline,
+                                    ci_outputs=ci_outputs,
+                                    remembered=remembered,
+                                    publish=publish,
+                                )
+                        with measured(report, "ci_disagreeing"):
+                            drop_disagreeing_traces(cwd, ci_outputs, report)
+                        return left
+                    except Unavailable:
+                        raise
+                    except Exception as error:
+                        # Partial hydration would leave Lake unpacking private copies (case b).
+                        raise Unavailable(
+                            f"expanded cache preparation failed: {type(error).__name__}: {error}"
+                        ) from error
+
+                def settle():
                     remembered.save()
                     report["json_read"] = remembered.read_count
                     report["json_remembered"] = len(remembered.used)
                     finish(pool, private, report, started, env, warm_env)
+
+                left = []
+                try:
+                    left = expanded(None, not background)
+                finally:
+                    if not left:
+                        settle()
+                if left:
+                    # What is left only makes Lake restores link instead of unpack, so the agent starts
+                    # now. The round's `lake` wrapper reads the installed marker when the agent launches.
+                    report["deferred"] = len(left)
+                    env.update({key: value for key, value in warm_env.items() if key.startswith("TAUCETI_PR_CACHE_")})
+                    log(
+                        f"expanded cache: {report['hits']} reused in {time.monotonic() - started:.1f}s; "
+                        f"expanding {len(left)} new archives while the agent works"
+                    )
+                    handoff = owned.pop_all()  # the download directory and its lease go with the expansion
+
+                    def rest():
+                        with handoff:
+                            try:
+                                expanded(left, True)
+                            finally:
+                                settle()
+
+                    _start_background(rest)
             else:
                 remembered.save()
                 finish(pool, private, report, started, env, warm_env)
@@ -1055,7 +1114,56 @@ def finish(pool, private, report, started, env, warm_env):
     with contextlib.suppress(OSError):
         atomic_json(pool / "status" / (status_key + ".json"), report)
     env.update({key: value for key, value in warm_env.items() if key.startswith("TAUCETI_PR_CACHE_")})
-    log(f"expanded cache: {report['hits']} reused, {report['expanded']} expanded; {report['seconds']:.1f}s preparation")
+    where = " (expanded in the background)" if report.get("deferred") else ""
+    log(
+        f"expanded cache: {report['hits']} reused, {report['expanded']} expanded; "
+        f"{report['seconds']:.1f}s preparation{where}"
+    )
+
+
+class Background:
+    """The rest of a preparation, expanding on a thread while the round's agent works."""
+
+    def __init__(self, work):
+        self.error = None
+        self.after = []  # run once the expansion completed: the fast-path receipt
+        self.thread = threading.Thread(target=self._run, args=(work,), name="expanded-cache", daemon=True)
+
+    def _run(self, work):
+        try:
+            work()
+        except BaseException as error:  # reported by join()
+            self.error = error
+
+    def join(self):
+        self.thread.join()
+        if self.error is not None:
+            log(
+                f"expanded cache: background expansion failed ({type(self.error).__name__}: {self.error}); "
+                "Lake unpacks what it needs and the next round prepares again"
+            )
+            return
+        for callback in self.after:
+            callback()
+
+
+_BACKGROUND: Background | None = None
+
+
+def _start_background(work):
+    global _BACKGROUND
+    _BACKGROUND = Background(work)
+    _BACKGROUND.thread.start()
+
+
+def join_background():
+    """Wait for a background expansion: before any pass that relinks or reads the private store."""
+    global _BACKGROUND
+    running, _BACKGROUND = _BACKGROUND, None
+    if running is not None:
+        if running.thread.is_alive():
+            log("expanded cache: waiting for the background expansion")
+        running.join()
 
 
 def same_filesystem(*paths):
@@ -1185,18 +1293,25 @@ def record_fastpath(cwd: Path, env: dict, *, report: dict | None = None, now: fl
         return
     private = Path(env["LAKE_CACHE_DIR"])
     pool = root(env)
-    fp = _fastpath_fingerprint(cwd, env, pool)
+    fp = _fastpath_fingerprint(cwd, env, pool)  # now, while HEAD is the prepared commit
     if fp is None:
         return
     pr_env = {k: v for k, v in env.items() if k.startswith("TAUCETI_PR_CACHE_")}
-    payload = {
-        "at": time.time() if now is None else now,
-        "fingerprint": fp,
-        "pr_cache_env": pr_env,
-        "hits": (report or {}).get("hits", 0) + (report or {}).get("expanded", 0),
-    }
-    with contextlib.suppress(OSError):
-        atomic_json(_fastpath_receipt(pool, private), payload)
+
+    def write():
+        payload = {
+            "at": time.time() if now is None else now,
+            "fingerprint": fp,
+            "pr_cache_env": pr_env,
+            "hits": (report or {}).get("hits", 0) + (report or {}).get("expanded", 0),
+        }
+        with contextlib.suppress(OSError):
+            atomic_json(_fastpath_receipt(pool, private), payload)
+
+    if _BACKGROUND is not None:
+        _BACKGROUND.after.append(write)  # only a completed expansion earns a receipt
+    else:
+        write()
 
 
 def summary():

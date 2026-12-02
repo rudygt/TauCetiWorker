@@ -521,6 +521,19 @@ restores CI's outputs by hard link. Modules CI has not published are the agent's
 are left alone. The receipt counts `ci_disagreeing_traces`, `ci_disagreeing_removed` and
 `ci_disagreeing_skipped` (deferred because a file was busy).
 
+Only archives some round has already expanded are hydrated before the agent starts. When main
+has moved, most of a fresh revision's archives are new (25,417 of 54,519 in one observed fix
+round, 313 seconds of expansion), and an agent usually spends its first minutes reading. So
+preparation hands the archives still to expand to a thread and the agent starts. Until the
+thread reaches an archive, its mapping is the archive one `lake cache get` wrote: a build that
+needs that module restores it by unpacking a private copy (never by compiling it), and the
+round-end canonical store relinks that copy. Traces that disagree with CI are dropped for the
+hydrated outputs before the agent starts and for the rest when the thread has expanded them.
+The round waits for the thread after its agent exits, before any relinking, and also when it
+stops before an agent (a cache wait, say). Only a completed expansion records the fast-path
+receipt, under the commit preparation saw; a failed one is logged, leaves no receipt, and the
+next round prepares again. `TAUCETI_EXPAND_IN_BACKGROUND=0` expands everything before the agent.
+
 Agents do not fetch TauCeti's cache themselves. Run with the worker's private `LAKE_CACHE_DIR`,
 `lake cache get` would rewrite every mapping preparation expanded back to its archive, Lake would
 unpack a private copy of each module it then builds, and the next preparation would rewrite the

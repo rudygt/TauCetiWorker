@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -52,9 +53,10 @@ class Cache(unittest.TestCase):
         warm_env = dict(env, LAKE_CACHE_DIR=str(self.root / "downloads"))
 
         @contextlib.contextmanager
-        def preparation(cwd, environment, *, refetch, report=None):
+        def preparation(cwd, environment, *, refetch, report=None, background=False):
             self.assertEqual(cwd, self.root)
             self.assertIs(environment, env)
+            self.assertTrue(background)  # rounds expand new archives while the agent works
             events.append("prepare")
             yield warm_env
             events.append("hydrate")
@@ -908,6 +910,87 @@ class Cache(unittest.TestCase):
         restored = json.loads((lib / "CacheFixture.trace").read_text())["outputs"]["o"]
         name = next(n for n in restored if n.endswith(".olean.private"))
         self.assertTrue(os.path.samefile(olean_private, private / "artifacts" / name), "restored by hard link")
+
+    @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "Lean/Lake needed for native fixture")
+    def test_real_lake_restores_an_archive_still_expanding_in_the_background(self):
+        """With background expansion, the agent starts before new archives are expanded. Lake must
+        still restore such a module (from its archive), never compile it, and the expansion that
+        runs afterwards publishes the entry and switches the mapping to linked outputs."""
+        prefix = Path(subprocess.check_output(["lean", "--print-prefix"], text=True).strip())
+        if not (prefix / "bin/leantar").is_file():
+            self.skipTest("toolchain has no leantar")
+        project = self.root / "project"
+        project.mkdir()
+        (project / "lakefile.toml").write_text('name = "TauCeti"\n[[lean_lib]]\nname = "CacheFixture"\n')
+        (project / "CacheFixture.lean").write_text("module\npublic def answer : Nat := 42\n")
+        env = dict(
+            os.environ,
+            PATH=str(prefix / "bin") + ":" + os.environ["PATH"],
+            LAKE_ARTIFACT_CACHE="0",
+            LAKE_RESTORE_ARTIFACTS="1",
+        )
+
+        def lake(*args, **extra):
+            return subprocess.run(
+                [str(prefix / "bin/lake"), *args],
+                cwd=project,
+                env={**env, **extra},
+                check=True,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            ).stdout
+
+        lake("build", "+CacheFixture:ltar")  # CI's archive
+        archive = next((project / ".lake/build").rglob("*.ltar"))
+        input_hash = json.loads(next((project / ".lake/build").rglob("*.trace")).read_text())["depHash"]
+        archive_hash = cache.hashes(cache.native(project, env, self.pool), [archive], self.root)[str(archive)]
+        private = self.root / "private"
+        report, started = {}, []
+        prepare_env = dict(
+            env, LAKE_CACHE_DIR=str(private), TAUCETI_BUILD_CACHE_ROOT=str(self.pool), LAKE_ARTIFACT_CACHE="1"
+        )
+        with (
+            patch.object(cache, "_start_background", side_effect=started.append),
+            cache.preparation(project, prepare_env, report=report, background=True) as warm,
+        ):
+            download = Path(warm["LAKE_CACHE_DIR"])  # what `lake cache get` leaves
+            (download / "artifacts").mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(archive, download / "artifacts" / (archive_hash + ".ltar"))
+            ltar = dict(schemaVersion=cache.SCHEMA, service=None, data=archive_hash + ".ltar")
+            atomic_json(download / "outputs/TauCeti" / (input_hash + ".json"), ltar)
+        self.assertEqual((len(started), report["deferred"], report["hits"]), (1, 1, 0))
+        mapping = private / "outputs/TauCeti" / (input_hash + ".json")
+        self.assertEqual(json.loads(mapping.read_text())["data"], archive_hash + ".ltar")
+
+        shutil.rmtree(project / ".lake/build")
+        result = lake("build", "CacheFixture", LAKE_CACHE_DIR=str(private), LAKE_ARTIFACT_CACHE="1")
+        self.assertIn("Unpacked CacheFixture", result)  # a private copy, relinked at round end
+        self.assertNotIn("Built CacheFixture", result)
+
+        started[0]()  # the expansion the agent ran alongside
+        self.assertEqual(report["expanded"], 1)
+        self.assertIsInstance(json.loads(mapping.read_text())["data"], dict)
+        self.assertTrue((self.pool / "entries" / archive_hash / "entry.json").is_file())
+        self.assertEqual(list((self.pool / "downloads").glob("prepare-*")), [], "the download went with it")
+
+    def test_boundaries_after_the_agent_wait_for_the_background_expansion(self):
+        from tauceti_worker import agents, canonical_store
+
+        release, seen = threading.Event(), []
+        cache._start_background(lambda: release.wait(30))
+        self.addCleanup(cache.join_background)
+        self.addCleanup(release.set)
+
+        def boundary(checkout, env, *, phase, prefix=()):
+            seen.append((phase, cache._BACKGROUND is None))
+            if phase == "prepare":
+                release.set()  # the agent starts with the expansion still running
+
+        with patch.object(canonical_store, "boundary", side_effect=boundary):
+            agents.relink_build_outputs(self.root, {}, phase="prepare")
+            agents.relink_build_outputs(self.root, {}, phase="round-end")
+        self.assertEqual(seen, [("prepare", False), ("round-end", True)])
 
 
 if __name__ == "__main__":

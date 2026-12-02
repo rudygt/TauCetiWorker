@@ -1426,6 +1426,10 @@ def run_agent_host(
                 log(f"claude: OAuth token revoked mid-round; resuming session {session} with the operator's new token")
                 launch, _, launch_stdin = host_agent_launch(CLAUDE_AUTH_RESUME_PROMPT, profile)
                 launch = [*launch, "--resume", session]
+        if host_caches:
+            from . import expanded_cache
+
+            expanded_cache.join_background()
         if env.get("TAUCETI_SHARED_MATHLIB_KEY"):
             from .shared_mathlib import record_result
 
@@ -2029,6 +2033,11 @@ def host_build_cache_context(cwd: Path, env: dict, logdir: Path, *, cache_wait: 
         with _host_build_cache_context(cwd, env, logdir, mathlib_view) as prefix:
             yield prefix
     finally:
+        from . import expanded_cache
+
+        # Also when the round stops before its agent (a cache wait, a failed probe): never leave a
+        # half-done expansion to be cut off at exit.
+        expanded_cache.join_background()
         env.pop(ENABLE, None)
 
 
@@ -2118,6 +2127,8 @@ def relink_build_outputs(cwd: Path, env: dict, *, phase: str, prefix=()) -> dict
     """
     from . import canonical_store
 
+    if phase != "prepare":
+        canonical_store.expanded_cache.join_background()
     try:
         return canonical_store.boundary(cwd, env, phase=phase, prefix=prefix or ())
     except canonical_store.expanded_cache.Unavailable as error:
@@ -2140,6 +2151,7 @@ def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None
         cwd,
         env,
         report=report,
+        background=env.get("TAUCETI_EXPAND_IN_BACKGROUND", "1") != "0",
         refetch=lambda warm: _cache_fetch(
             [
                 *prefix,

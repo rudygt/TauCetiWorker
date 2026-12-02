@@ -13,6 +13,7 @@ Usage: fast_verify.py verify [--base REF] [--policy ordinary]  (the official arg
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from collections import deque
@@ -353,8 +355,68 @@ def lint_env(ctx: Context) -> dict:
     return {**ctx.env, "LINT_CHANGED_ONLY": "1", "LINT_ONLY_MODULES": str(ctx.modules_file)}
 
 
+def _run_captured(
+    ctx: Context,
+    name: str,
+    *args,
+    env: dict | None = None,
+    procs: list[subprocess.Popen] | None = None,
+    procs_lock: threading.Lock | None = None,
+) -> tuple[bytes, bytes]:
+    """Run an official TauCetiTools script while capturing stdout/stderr for deterministic replay."""
+    command = [sys.executable] if name.endswith(".py") else ["bash", "-o", "pipefail"]
+    cmd = [*command, str(ctx.official.SCRIPTS / name), *map(str, args)]
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if procs is not None and procs_lock is not None:
+        with procs_lock:
+            procs.append(proc)
+    stdout, stderr = proc.communicate()
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
+    return stdout, stderr
+
+
 def style(ctx: Context) -> None:
     ctx.official.run("lint-style.sh", env=lint_env(ctx))
+
+
+def _style_captured(ctx: Context, procs: list[subprocess.Popen], lock: threading.Lock) -> tuple[bytes, bytes]:
+    return _run_captured(ctx, "lint-style.sh", env=lint_env(ctx), procs=procs, procs_lock=lock)
+
+
+def _dot_notation_args(ctx: Context) -> tuple[list, tempfile.TemporaryDirectory | None]:
+    """Build `lint-dot-notation.py` arguments, using the current tree as base when ownership is unchanged."""
+    lean_source = load_script(ctx.official.SCRIPTS, "lean_source.py")
+    paths = [module_path(module) for module in ctx.modules]
+
+    def owned(directory: Path):
+        texts = {Path(p): (directory / p).read_text(errors="ignore") for p in paths if (directory / p).is_file()}
+        return lean_source.own_declaration_paths(texts)
+
+    baseline = ctx.root / "scripts/lint-dot-notation-baseline.txt"  # the project's policy file wins
+    if not baseline.is_file():
+        baseline = ctx.official.SCRIPTS / "lint-dot-notation-baseline.txt"
+    library = ctx.root / ctx.library
+    common = [
+        "--baseline",
+        baseline,
+        "--mathlib-root",
+        ctx.root / ".lake/packages/mathlib/Mathlib",
+        "--source-root",
+        library,
+        "--context-cache",
+        ctx.root / ".lake/dot-notation-context/context.json",
+    ]
+    if owned(ctx.base_tree(paths)) == owned(ctx.root):
+        return [*common, "--only-modules", ctx.modules_file, "--base-source-root", library], None
+    if ctx.selected["mode"] != "scoped":
+        return common, None
+    tmp = tempfile.TemporaryDirectory(prefix="local-dot-notation-")
+    directory = Path(tmp.name)
+    archive = directory / "base.tar"
+    archive.write_bytes(ctx.git("archive", ctx.merge_base, ctx.library))
+    subprocess.run(["tar", "-xf", str(archive), "-C", str(directory)], check=True)
+    return [*common, "--only-modules", ctx.modules_file, "--base-source-root", directory / ctx.library], tmp
 
 
 def dot_notation(ctx: Context) -> None:
@@ -365,30 +427,29 @@ def dot_notation(ctx: Context) -> None:
     over files. Unchanged files add the same paths to both sides, so when the changed files add the
     same paths before and after, the current tree compares equal exactly as the base tree would.
     """
-    lean_source = load_script(ctx.official.SCRIPTS, "lean_source.py")
-    paths = [module_path(module) for module in ctx.modules]
+    args, tmp = _dot_notation_args(ctx)
+    try:
+        ctx.official.run("lint-dot-notation.py", *args)
+    finally:
+        if tmp is not None:
+            tmp.cleanup()
 
-    def owned(directory: Path):
-        texts = {Path(p): (directory / p).read_text(errors="ignore") for p in paths if (directory / p).is_file()}
-        return lean_source.own_declaration_paths(texts)
 
-    if owned(ctx.base_tree(paths)) != owned(ctx.root):
-        ctx.official.dot_notation(ctx.root, ctx.selected, ctx.modules_file)
-        return
-    baseline = ctx.root / "scripts/lint-dot-notation-baseline.txt"  # the project's policy file wins
-    if not baseline.is_file():
-        baseline = ctx.official.SCRIPTS / "lint-dot-notation-baseline.txt"
-    library = ctx.root / ctx.library
-    ctx.official.run(
-        "lint-dot-notation.py",
-        *("--baseline", baseline, "--mathlib-root", ctx.root / ".lake/packages/mathlib/Mathlib"),
-        *("--source-root", library, "--context-cache", ctx.root / ".lake/dot-notation-context/context.json"),
-        *("--only-modules", ctx.modules_file, "--base-source-root", library),
-    )
+def _dot_notation_captured(ctx: Context, procs: list[subprocess.Popen], lock: threading.Lock) -> tuple[bytes, bytes]:
+    args, tmp = _dot_notation_args(ctx)
+    try:
+        return _run_captured(ctx, "lint-dot-notation.py", *args, procs=procs, procs_lock=lock)
+    finally:
+        if tmp is not None:
+            tmp.cleanup()
 
 
 def environment(ctx: Context) -> None:
     ctx.official.run("local_lint.py", "--modules", ctx.modules_file, env=lint_env(ctx))
+
+
+def _environment_captured(ctx: Context, procs: list[subprocess.Popen], lock: threading.Lock) -> tuple[bytes, bytes]:
+    return _run_captured(ctx, "local_lint.py", "--modules", ctx.modules_file, env=lint_env(ctx), procs=procs, procs_lock=lock)
 
 
 PHASES = (
@@ -403,17 +464,80 @@ PHASES = (
 )
 
 
+def _replay_output(stdout: bytes | None, stderr: bytes | None) -> None:
+    if stdout:
+        sys.stdout.buffer.write(stdout)
+        sys.stdout.buffer.flush()
+    if stderr:
+        sys.stderr.buffer.write(stderr)
+        sys.stderr.buffer.flush()
+
+
 def verify(ctx: Context) -> int:
     started = time.monotonic()
-    timings = []
+    timings: list[str] = []
     code = 75
+    procs: list[subprocess.Popen] = []
+    procs_lock = threading.Lock()
+
+    def terminate_background() -> None:
+        with procs_lock:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.terminate()
+
+    def timed_captured(fn):
+        began = time.monotonic()
+        try:
+            out, err = fn(ctx, procs, procs_lock)
+            return out, err, time.monotonic() - began, None
+        except Exception as exc:
+            return None, None, time.monotonic() - began, exc
+
     try:
-        for phase in PHASES:
-            began = time.monotonic()
+        # Phase 1: fast source guards; also materializes cached files/properties before worker threads start.
+        began = time.monotonic()
+        try:
+            sources(ctx)
+        finally:
+            timings.append(f"sources {time.monotonic() - began:.1f}")
+
+        # Pre-materialize cached properties used by concurrent phases.
+        _ = ctx.modules_file
+        _ = ctx.changed_paths_file
+        _ = ctx.base_paths
+
+        # Run read-only style and dot-notation checks concurrently with build -> axioms -> module-system -> environment,
+        # replaying captured output in exact canonical phase order.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            style_fut = pool.submit(timed_captured, _style_captured)
+            dot_fut = pool.submit(timed_captured, _dot_notation_captured)
             try:
-                phase.run(ctx)
-            finally:
-                timings.append(f"{phase.name} {time.monotonic() - began:.1f}")
+                for name, fn in (
+                    ("build", build),
+                    ("shim-expiry", shims),
+                    ("axioms", axioms),
+                    ("module-system", module_system),
+                ):
+                    began = time.monotonic()
+                    try:
+                        fn(ctx)
+                    finally:
+                        timings.append(f"{name} {time.monotonic() - began:.1f}")
+                env_fut = pool.submit(timed_captured, _environment_captured)
+            except BaseException:
+                terminate_background()
+                raise
+
+            for name, fut in (("style", style_fut), ("dot-notation", dot_fut), ("environment", env_fut)):
+                out, err, elapsed, exc = fut.result()
+                timings.append(f"{name} {elapsed:.1f}")
+                if exc is not None:
+                    terminate_background()
+                    if isinstance(exc, subprocess.CalledProcessError):
+                        _replay_output(exc.output, exc.stderr)
+                    raise exc
+                _replay_output(out, err)
         code = 0
     except subprocess.CalledProcessError as error:
         code = error.returncode

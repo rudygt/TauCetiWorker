@@ -218,7 +218,8 @@ def native(cwd, env, pool):
 def hashes(program, paths, directory):
     request = directory / "hash-request.json"
     request.write_text(json.dumps([str(p) for p in paths]))
-    result = subprocess.check_output([str(program), str(request)], text=True, timeout=45)
+    timeout = max(45, len(paths) // 20)
+    result = subprocess.check_output([str(program), str(request)], text=True, timeout=timeout)
     return {path: f"{value:016x}" for path, value in map(json.loads, result.splitlines())}
 
 
@@ -535,15 +536,17 @@ def expand(
         return
     deadline = math.inf if deadline is None else deadline
     program = None
+    lean_prefix = None
+    leantar_jobs = str(max(4, min(12, os.cpu_count() or 4)))
     completed = 0
     from .canonical_store import Guard, fingerprint, reconcile, rejected
 
     guard = Guard()  # One lazy /proc scan for every alias this expansion may replace.
     refused = rejected(pool)  # read once per expansion, not once per entry
-    for offset in range(0, len(pending), 128):
+    for offset in range(0, len(pending), 256):
         with contextlib.ExitStack() as stack:
             missing = []
-            batch = pending[offset : offset + 128]
+            batch = pending[offset : offset + 256]
 
             def hydrated(input_hash, entry):
                 hydrate(
@@ -634,16 +637,17 @@ def expand(
                             base=[str(base / "lib"), str(base / "ir")],
                         )
                     )
-                prefix = Path(
-                    subprocess.check_output(["lean", "--print-prefix"], cwd=cwd, env=env, text=True, timeout=10).strip()
-                )
+                if lean_prefix is None:
+                    lean_prefix = Path(
+                        subprocess.check_output(["lean", "--print-prefix"], cwd=cwd, env=env, text=True, timeout=10).strip()
+                    )
                 subprocess.run(
-                    [str(prefix / "bin/leantar"), "--jobs", "4", "-x", "-j", "-"],
+                    [str(lean_prefix / "bin/leantar"), "--jobs", leantar_jobs, "-x", "-j", "-"],
                     input=json.dumps(jobs),
                     text=True,
                     check=True,
                     capture_output=True,
-                    timeout=60,
+                    timeout=120,
                 )
                 files = [p for p in work.rglob("*") if p.is_file() and p.suffix not in (".trace", ".hash", ".json")]
                 computed = hashes(program, files, work)

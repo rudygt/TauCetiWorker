@@ -53,10 +53,10 @@ class Cache(unittest.TestCase):
         warm_env = dict(env, LAKE_CACHE_DIR=str(self.root / "downloads"))
 
         @contextlib.contextmanager
-        def preparation(cwd, environment, *, refetch, report=None, background=False):
+        def preparation(cwd, environment, *, refetch, report=None, mode="upfront"):
             self.assertEqual(cwd, self.root)
             self.assertIs(environment, env)
-            self.assertTrue(background)  # rounds expand new archives while the agent works
+            self.assertEqual(mode, "background")  # rounds expand new archives while the agent works
             events.append("prepare")
             yield warm_env
             events.append("hydrate")
@@ -202,6 +202,32 @@ class Cache(unittest.TestCase):
         with patch.object(Path, "unlink", side_effect=AssertionError("second pass removed something")):
             cache.drop_disagreeing_traces(checkout, ci_outputs, report)
         self.assertEqual(report["ci_disagreeing_traces"], 0)
+
+    def test_traces_are_checked_against_published_outputs_without_hydrating(self):
+        """On demand, nothing is hydrated: CI's outputs come from an expanded pool entry when one
+        exists, and otherwise only the archive name is known, so a local build CI also published is
+        dropped (Lake unpacks CI's) while a module restored from that very archive stays."""
+        checkout = self.root / "checkout"
+        ci = dict(o=["1" * 16 + ".olean"], i="2" * 16 + ".ilean", c="3" * 16 + ".c", m=True, l="4" * 16 + ".ltar")
+        local = dict(o=["5" * 16 + ".olean"], i="2" * 16 + ".ilean", c="3" * 16 + ".c", m=True)
+        atomic_json(self.pool / "entries" / ("4" * 16) / "entry.json", dict(data=ci))
+        unexpanded = "6" * 16 + ".ltar"
+        manifest = {
+            "a" * 16: dict(data=ci["l"]),
+            "b" * 16: dict(data=unexpanded),
+            "c" * 16: dict(data=ci["l"]),
+        }
+        disagreeing = self._trace(checkout, "A/Disagreeing", "a" * 16, local)
+        agreeing = self._trace(checkout, "A/Agreeing", "c" * 16, {k: v for k, v in ci.items() if k != "l"})
+        unknown = self._trace(checkout, "A/Unknown", "b" * 16, local)
+        restored = self._trace(checkout, "A/Restored", "b" * 16, dict(local, l=unexpanded))
+        own = self._trace(checkout, "A/Own", "d" * 16, local)
+        report = {}
+        cache.drop_disagreeing_traces(checkout, cache.PublishedOutputs(self.pool, manifest), report)
+        self.assertEqual(
+            [t.exists() for t in (disagreeing, agreeing, unknown, restored, own)], [False, True, False, True, True]
+        )
+        self.assertEqual(report["ci_disagreeing_removed"], 2)
 
     def test_busy_disagreeing_trace_is_deferred(self):
         from tauceti_worker.canonical_store import Guard
@@ -911,11 +937,8 @@ class Cache(unittest.TestCase):
         name = next(n for n in restored if n.endswith(".olean.private"))
         self.assertTrue(os.path.samefile(olean_private, private / "artifacts" / name), "restored by hard link")
 
-    @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "Lean/Lake needed for native fixture")
-    def test_real_lake_restores_an_archive_still_expanding_in_the_background(self):
-        """With background expansion, the agent starts before new archives are expanded. Lake must
-        still restore such a module (from its archive), never compile it, and the expansion that
-        runs afterwards publishes the entry and switches the mapping to linked outputs."""
+    def _prepare_ci_archive(self, mode, started):
+        """Prepare with `mode` from a download holding CI's archive of a one-module package."""
         prefix = Path(subprocess.check_output(["lean", "--print-prefix"], text=True).strip())
         if not (prefix / "bin/leantar").is_file():
             self.skipTest("toolchain has no leantar")
@@ -946,20 +969,19 @@ class Cache(unittest.TestCase):
         input_hash = json.loads(next((project / ".lake/build").rglob("*.trace")).read_text())["depHash"]
         archive_hash = cache.hashes(cache.native(project, env, self.pool), [archive], self.root)[str(archive)]
         private = self.root / "private"
-        report, started = {}, []
+        report = {}
         prepare_env = dict(
             env, LAKE_CACHE_DIR=str(private), TAUCETI_BUILD_CACHE_ROOT=str(self.pool), LAKE_ARTIFACT_CACHE="1"
         )
         with (
             patch.object(cache, "_start_background", side_effect=started.append),
-            cache.preparation(project, prepare_env, report=report, background=True) as warm,
+            cache.preparation(project, prepare_env, report=report, mode=mode) as warm,
         ):
             download = Path(warm["LAKE_CACHE_DIR"])  # what `lake cache get` leaves
             (download / "artifacts").mkdir(parents=True, exist_ok=True)
             shutil.copyfile(archive, download / "artifacts" / (archive_hash + ".ltar"))
             ltar = dict(schemaVersion=cache.SCHEMA, service=None, data=archive_hash + ".ltar")
             atomic_json(download / "outputs/TauCeti" / (input_hash + ".json"), ltar)
-        self.assertEqual((len(started), report["deferred"], report["hits"]), (1, 1, 0))
         mapping = private / "outputs/TauCeti" / (input_hash + ".json")
         self.assertEqual(json.loads(mapping.read_text())["data"], archive_hash + ".ltar")
 
@@ -967,12 +989,38 @@ class Cache(unittest.TestCase):
         result = lake("build", "CacheFixture", LAKE_CACHE_DIR=str(private), LAKE_ARTIFACT_CACHE="1")
         self.assertIn("Unpacked CacheFixture", result)  # a private copy, relinked at round end
         self.assertNotIn("Built CacheFixture", result)
+        return report, mapping, archive_hash
 
+    @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "Lean/Lake needed for native fixture")
+    def test_real_lake_restores_an_archive_still_expanding_in_the_background(self):
+        """With background expansion, the agent starts before new archives are expanded. Lake must
+        still restore such a module (from its archive), never compile it, and the expansion that
+        runs afterwards publishes the entry and switches the mapping to linked outputs."""
+        started = []
+        report, mapping, archive_hash = self._prepare_ci_archive("background", started)
+        self.assertEqual((len(started), report["deferred"], report["hits"]), (1, 1, 0))
         started[0]()  # the expansion the agent ran alongside
         self.assertEqual(report["expanded"], 1)
         self.assertIsInstance(json.loads(mapping.read_text())["data"], dict)
         self.assertTrue((self.pool / "entries" / archive_hash / "entry.json").is_file())
         self.assertEqual(list((self.pool / "downloads").glob("prepare-*")), [], "the download went with it")
+
+    @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "Lean/Lake needed for native fixture")
+    def test_on_demand_preparation_expands_nothing_and_lake_unpacks_what_it_restores(self):
+        """On demand, preparation installs the archive mappings and stops: no hydration, no expansion,
+        no thread. Lake restores a module the round builds by unpacking its archive, never compiling it."""
+        started = []
+        report, mapping, archive_hash = self._prepare_ci_archive("on-demand", started)
+        self.assertEqual((started, report["mode"], report["hits"], report["expanded"]), ([], "on-demand", 0, 0))
+        # Lake records the outputs it unpacked: only modules a round used end up expanded.
+        self.assertIsInstance(json.loads(mapping.read_text())["data"], dict)
+        self.assertFalse((self.pool / "entries" / archive_hash).exists())
+        self.assertEqual(list((self.pool / "downloads").glob("prepare-*")), [])
+
+    def test_unknown_expansion_mode_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "expected one of upfront, background, on-demand"):
+            with cache.preparation(self.root, {}, mode="lazy"):
+                pass
 
     def test_boundaries_after_the_agent_wait_for_the_background_expansion(self):
         from tauceti_worker import agents, canonical_store

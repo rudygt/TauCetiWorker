@@ -32,6 +32,7 @@ from .runtime_status import read_json
 HASH = re.compile(r"[0-9a-f]{16}")
 ARTIFACT = re.compile(r"[0-9a-f]{16}\.(?:ltar|olean(?:\.server|\.private)?|ilean|ir(?:\.sig)?|c|bc)")
 SCHEMA = "2026-02-25"
+MODES = ("upfront", "background", "on-demand")
 
 
 class Unavailable(RuntimeError):
@@ -816,6 +817,29 @@ def transfer(download, private, seeded=(), *, manifest=None, private_mappings=No
                 known[key] = data
 
 
+class PublishedOutputs:
+    """CI's outputs for each input hash a manifest names, for `drop_disagreeing_traces` without
+    hydrating: an expanded pool entry's outputs, read when a trace asks, or only the archive name
+    ("l") when no round has expanded that archive."""
+
+    def __init__(self, pool, manifest):
+        self.pool = pool
+        self.archives = dict(entries(None, manifest))
+
+    def __bool__(self):
+        return bool(self.archives)
+
+    def get(self, input_hash):
+        archive = self.archives.get(input_hash)
+        if archive is None:
+            return None
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            data = read_json(self.pool / "entries" / archive[:-5] / "entry.json")["data"]
+            descriptions(data)
+            return data
+        return {"l": archive}
+
+
 def drop_disagreeing_traces(checkout, ci_outputs, report, *, guard=None):
     """Remove module traces whose input hash CI published with different outputs.
 
@@ -855,6 +879,8 @@ def drop_disagreeing_traces(checkout, ci_outputs, report, *, guard=None):
                 if not isinstance(ci, dict) or not isinstance(local, dict):
                     continue
                 # "l" names the archive a restored module came from; a local build has none.
+                if local.get("l") is not None and local.get("l") == ci.get("l"):
+                    continue  # restored from CI's own archive
                 if {k: v for k, v in local.items() if k != "l"} == {k: v for k, v in ci.items() if k != "l"}:
                     continue
                 found += 1
@@ -883,16 +909,27 @@ def drop_disagreeing_traces(checkout, ci_outputs, report, *, guard=None):
 
 
 @contextlib.contextmanager
-def preparation(cwd, env, *, refetch=None, report=None, background=False):
+def preparation(cwd, env, *, refetch=None, report=None, mode="upfront"):
     """Use fresh CI metadata, reusing existing archive bytes without trusting agent mappings.
 
     Every failure after the operator opt-out raises `Unavailable`: a round that silently kept
     private copies would undo the one-copy-per-host invariant. `CorruptArchive` refetches once.
 
-    With ``background``, archives no round has expanded yet (most of them when main has moved)
-    are expanded on a thread after the context exits, while the agent works; `join_background`
-    waits for it, and a failure there is logged and leaves no fast-path receipt.
+    ``mode`` says what happens to the archives of the revisions fetched:
+
+    * ``upfront`` hydrates every module already expanded and expands the rest before the context
+      exits, so every restore during the round is a hard link.
+    * ``background`` hydrates first and expands what no round has expanded yet (most of it when
+      main has moved) on a thread after the context exits, while the agent works;
+      `join_background` waits for it, and a failure there is logged and leaves no fast-path receipt.
+    * ``on-demand`` installs only the archive mappings. Lake unpacks the modules the round's builds
+      restore (a couple of thousand of the library's fifty thousand in a fix round), and the
+      round-end canonical store keeps one copy of what it unpacked. Nothing else is hydrated or
+      expanded, so a revision whose input hashes moved costs its compressed archives, not the tens
+      of gigabytes and minutes of expanding every module.
     """
+    if mode not in MODES:
+        raise ValueError(f"expanded cache mode {mode!r}: expected one of {', '.join(MODES)}")
     join_background()  # one preparation at a time per private store
     if env.get("TAUCETI_SHARED_ARTIFACTS", "1") == "0" or not env.get("LAKE_CACHE_DIR"):
         yield env
@@ -1078,11 +1115,19 @@ def preparation(cwd, env, *, refetch=None, report=None, background=False):
                     finish(pool, private, report, started, env, warm_env)
 
                 left = []
-                try:
-                    left = expanded(None, not background)
-                finally:
-                    if not left:
+                if mode == "on-demand":
+                    report["mode"] = mode
+                    try:
+                        with measured(report, "ci_disagreeing"):
+                            drop_disagreeing_traces(cwd, PublishedOutputs(pool, manifest), report)
+                    finally:
                         settle()
+                else:
+                    try:
+                        left = expanded(None, mode == "upfront")
+                    finally:
+                        if not left:
+                            settle()
                 if left:
                     # What is left only makes Lake restores link instead of unpack, so the agent starts
                     # now. The round's `lake` wrapper reads the installed marker when the agent launches.
@@ -1114,6 +1159,12 @@ def finish(pool, private, report, started, env, warm_env):
     with contextlib.suppress(OSError):
         atomic_json(pool / "status" / (status_key + ".json"), report)
     env.update({key: value for key, value in warm_env.items() if key.startswith("TAUCETI_PR_CACHE_")})
+    if report.get("mode") == "on-demand":
+        log(
+            f"expanded cache: on demand, {report.get('mappings', 0)} archive mappings installed; Lake unpacks "
+            f"what the round restores; {report['seconds']:.1f}s preparation"
+        )
+        return
     where = " (expanded in the background)" if report.get("deferred") else ""
     log(
         f"expanded cache: {report['hits']} reused, {report['expanded']} expanded; "

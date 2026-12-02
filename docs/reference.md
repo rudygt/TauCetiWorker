@@ -446,7 +446,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_LAKE_STORE_CAP_GIB` | unset (no cap) | Cap on the bytes a worker's default `LAKE_CACHE_DIR` holds alone; overrides `cap_gib` in `<workers state>/lake-store.json`. See [workers](workers.md), "Capping each worker's Lake store". |
 | `LAKE_CACHE_MAX_REVS` | `100` | Maximum revision history searched for published TauCeti artifacts; `0` searches all history. Host coding rounds warm both their selected branch and current main, and wait rather than start when the revision found has different dependencies (see [workers](workers.md), "Waiting for a matching TauCeti cache"). |
 | `LAKE_ARTIFACT_CACHE` | `1` | Keep local build outputs in Lake's artifact store so later rounds can reuse them. |
-| `TAUCETI_EXPAND_IN_BACKGROUND` | `1` | Expand TauCeti archives no round has expanded yet while the agent works, instead of before it starts; `0` expands them all first (see [workers](workers.md)). |
+| `TAUCETI_EXPAND` | `background` | What preparation does with the fetched TauCeti archives: `background` expands those no round has expanded yet while the agent works, `upfront` expands them all before it starts, `on-demand` expands none and lets Lake unpack the modules the round restores (see [workers](workers.md)). |
 | `LAKE_RESTORE_ARTIFACTS` | `1` | Copy artifact-store hits into the build directory for TauCeti's post-build audits. |
 | `TAUCETI_CLAUDE_CMD` | `claude` | The `claude` executable for host rounds; split as a shell word list, the usual flags appended. |
 | `TAUCETI_AGY_CMD` | `agy` | The `agy` executable for host rounds and usage queries; split as a shell word list, the usual flags appended. |

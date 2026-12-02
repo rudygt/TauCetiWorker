@@ -532,7 +532,18 @@ hydrated outputs before the agent starts and for the rest when the thread has ex
 The round waits for the thread after its agent exits, before any relinking, and also when it
 stops before an agent (a cache wait, say). Only a completed expansion records the fast-path
 receipt, under the commit preparation saw; a failed one is logged, leaves no receipt, and the
-next round prepares again. `TAUCETI_EXPAND_IN_BACKGROUND=0` expands everything before the agent.
+next round prepares again. `TAUCETI_EXPAND=upfront` expands everything before the agent.
+
+`TAUCETI_EXPAND=on-demand` does neither: preparation installs the archive mappings and stops.
+Expanding every module is a bet that later rounds reuse the same revision, and a host whose
+rounds hop between revisions loses it: in two fix rounds on 2026-12-02, on PRs based on different
+mains, preparation expanded 22,412 and 45,280 archives (15.6 and 22.8 GiB new on disk, 91% of it
+`.olean.private`, which changes with nearly every main even where the public `.olean` does not),
+while the second round's builds left 2,143 of the library's 53,511 modules in the checkout. On
+demand, Lake unpacks just the modules a build restores (that round's whole import closure took
+under 20 seconds) and records them in the private store; the round-end canonical store keeps one
+copy. Traces that disagree with CI are checked against expanded pool entries where they exist, and
+otherwise a local build of an input CI published is dropped so Lake restores CI's archive.
 
 Agents do not fetch TauCeti's cache themselves. Run with the worker's private `LAKE_CACHE_DIR`,
 `lake cache get` would rewrite every mapping preparation expanded back to its archive, Lake would

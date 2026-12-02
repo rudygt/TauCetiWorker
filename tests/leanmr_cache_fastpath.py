@@ -29,6 +29,7 @@ class TestExpandedCacheFastpath(unittest.TestCase):
         self._git("init", "-q")
         self._git("config", "user.email", "test@example.com")
         self._git("config", "user.name", "Test")
+        (self.repo / ".gitignore").write_text(".lake/\n")
         (self.repo / "lean-toolchain").write_text("leanprover/lean4:v4.37.0-rc1\n")
         (self.repo / "lake-manifest.json").write_text('{"version": 1}\n')
         self._git("add", ".")
@@ -79,12 +80,30 @@ class TestExpandedCacheFastpath(unittest.TestCase):
         # TTL expiry invalidates
         self.assertFalse(expanded_cache.try_fastpath(self.repo, dict(self.base_env), now=1000.0 + 3601.0))
 
-        # Mathlib view change invalidates
+        # Mathlib view change invalidates (fallback when view.json is absent)
         self.assertFalse(
             expanded_cache.try_fastpath(
                 self.repo, {**self.base_env, "TAUCETI_SHARED_MATHLIB_VIEW": '["bwrap", "--entry", "v2"]'}, now=1050.0
             )
         )
+
+        # Shared Mathlib view.json: rotating per-round bwrap overlay generation UUID still HITS,
+        # while changing the immutable (layout, key, rev) or dropping TAUCETI_SHARED_MATHLIB_VIEW invalidates.
+        view_json = self.repo / ".lake/tauceti-mathlib/view.json"
+        view_json.parent.mkdir(parents=True, exist_ok=True)
+        view_json.write_text('{"layout":"/pool/v4","key":"entry-aaa","rev":"rev1","generation":"gen-1"}\n')
+        gen1_env = {**rec_env, "TAUCETI_SHARED_MATHLIB_VIEW": '["bwrap","--overlay","gen-1/upper"]'}
+        gen2_env = {**self.base_env, "TAUCETI_SHARED_MATHLIB_VIEW": '["bwrap","--overlay","gen-2/upper"]'}
+        expanded_cache.record_fastpath(self.repo, gen1_env, report={"hits": 53512}, now=1060.0)
+        view_json.write_text('{"layout":"/pool/v4","key":"entry-aaa","rev":"rev1","generation":"gen-2"}\n')
+        self.assertTrue(expanded_cache.try_fastpath(self.repo, dict(gen2_env), now=1070.0))
+        view_json.write_text('{"layout":"/pool/v4","key":"entry-bbb","rev":"rev1","generation":"gen-2"}\n')
+        self.assertFalse(expanded_cache.try_fastpath(self.repo, dict(gen2_env), now=1070.0))
+        view_json.write_text('{"layout":"/pool/v4","key":"entry-aaa","rev":"rev1","generation":"gen-2"}\n')
+        no_view_env = {k: v for k, v in self.base_env.items() if k != "TAUCETI_SHARED_MATHLIB_VIEW"}
+        self.assertFalse(expanded_cache.try_fastpath(self.repo, no_view_env, now=1070.0))
+        view_json.unlink()
+        expanded_cache.record_fastpath(self.repo, rec_env, report={"hits": 53512}, now=1000.0)
 
         # Dirty working tree invalidates
         (self.repo / "dirty.lean").write_text("theorem x : True := trivial\n")

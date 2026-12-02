@@ -1059,12 +1059,21 @@ def _fastpath_fingerprint(cwd: Path, env: dict, pool: Path) -> dict | None:
     with contextlib.suppress(OSError):
         st = rejected_path.stat()
         rejected_sig = [st.st_mtime_ns, st.st_size]
+    raw_view = env.get("TAUCETI_SHARED_MATHLIB_VIEW", "")
+    if raw_view:
+        view_info = read_json(cwd / ".lake/tauceti-mathlib/view.json")
+        if view_info.get("key") or view_info.get("layout"):
+            mathlib_view = [view_info.get("layout", ""), view_info.get("key", ""), view_info.get("rev", "")]
+        else:
+            mathlib_view = raw_view
+    else:
+        mathlib_view = ""
     return {
         "head": head,
         "main": main,
         "toolchain": toolchain,
         "manifest_sha": manifest_sha,
-        "mathlib_view": env.get("TAUCETI_SHARED_MATHLIB_VIEW", ""),
+        "mathlib_view": mathlib_view,
         "private": str(Path(env["LAKE_CACHE_DIR"]).resolve()),
         "pool": str(pool.resolve()),
         "rev_map": [rev_st.st_mtime_ns, rev_st.st_size],

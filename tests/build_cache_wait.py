@@ -31,6 +31,9 @@ FAKE_LAKE = """#!/usr/bin/env python3
 import os, subprocess, sys
 from pathlib import Path
 a = sys.argv[1:]
+if os.environ.get("FAKE_CALLS"):
+    with open(os.environ["FAKE_CALLS"], "a") as calls:
+        calls.write(" ".join(a) + "\\n")
 maps = Path(os.environ["LAKE_CACHE_DIR"]) / "revisions/TauCeti"
 published = set(os.environ.get("FAKE_PUBLISHED", "").split())
 def use(rev):
@@ -179,6 +182,38 @@ class BuildCacheWait(unittest.TestCase):
         (maps / f"{self.c1}.jsonl").write_text("{}\n")
         self.warm()
         self.assertIsNone(self.marker(self.c4))
+
+    def test_main_whose_map_and_archives_are_local_needs_no_lake(self):
+        head = self.pr_head(self.c3)
+        maps = self.download / "revisions/TauCeti"
+        maps.mkdir(parents=True)
+        one, two = "0" * 15 + "1", "0" * 15 + "2"
+        archives = {one: "a" * 16 + ".ltar", two: "b" * 16 + ".ltar"}
+        for rev, keys in ((self.c3, [one]), (self.c4, [one, two])):
+            rows = ['"2026-03-17"', *(json.dumps([key, archives[key]]) for key in keys)]
+            (maps / f"{rev}.jsonl").write_text("\n".join(rows) + "\n")
+        (self.download / "artifacts").mkdir()
+        for archive in archives.values():
+            (self.download / "artifacts" / archive).write_bytes(b"x")
+        # What the head fetch writes for c3's map; the local install copies Lake's fields from it.
+        row = {"schemaVersion": "2026-02-25", "service": "svc", "repo": "o/TauCeti", "data": archives[one]}
+        outputs = self.download / "outputs/TauCeti"
+        outputs.mkdir(parents=True)
+        (outputs / f"{one}.json").write_text(json.dumps(row))
+        calls = self.root / "calls"
+        with patch.dict(self.env, FAKE_CALLS=str(calls)):
+            self.warm()
+        self.assertFalse([line for line in calls.read_text().splitlines() if "--rev" in line])
+        self.assertEqual(json.loads((outputs / f"{two}.json").read_text()), {**row, "data": archives[two]})
+        self.assertTrue(any(self.c4[:12] + "'s map and archives were local" in line for line in self.logs))
+        self.assertIsNone(self.marker(head))
+        # An archive main adds that is not here yet is Lake's to download.
+        (self.download / "artifacts" / archives[two]).unlink()
+        (outputs / f"{two}.json").unlink()
+        calls.unlink()
+        with patch.dict(self.env, FAKE_CALLS=str(calls)):
+            self.warm()
+        self.assertTrue([line for line in calls.read_text().splitlines() if "--rev " + self.c4 in line])
 
     def test_pr_round_proceeds_when_mains_cache_matches_its_head(self):
         head = self.pr_head(self.c3)  # new dependencies; its own history is cached only at c1

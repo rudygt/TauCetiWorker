@@ -95,6 +95,7 @@ RUN_STDLIB=(
   queue_repair_upload.py
   queue_claude_stdin.py
   expanded_cache.py
+  leanmr_cache_fastpath.py
   canonical_store.py
   cache_storage.py
   local_lint.py

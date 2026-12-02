@@ -2101,9 +2101,7 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
     waits = env.get(build_cache_wait.ENABLE) == "1"
     # Before the main fetch adds its own map: which revision this fetch actually installed.
     installed = (
-        build_cache_wait.installed_revision(cwd, env.get("LAKE_CACHE_DIR"), max_revs)
-        if waits and result == "ready"
-        else None
+        build_cache_wait.installed_revision(cwd, env.get("LAKE_CACHE_DIR"), max_revs) if result == "ready" else None
     )
     main_hit = None
 
@@ -2119,6 +2117,14 @@ def warm_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None) -
         toolchain = git("show", base_ref + ":lean-toolchain")
         revisions = git("rev-list", *([] if max_revs == "0" else [f"--max-count={max_revs}"]), base_ref)
         for revision in revisions.splitlines():
+            local = None
+            if installed:  # known only with a cache directory
+                with expanded_cache.measured(report, "tauceti_main_local"):
+                    local = expanded_cache.install_local_revision(Path(env["LAKE_CACHE_DIR"]), revision, installed)
+            if local is not None:
+                log(f"host build caches: TauCeti main cache ready ({revision[:12]}'s map and archives were local)")
+                main_hit = revision
+                break
             status = fetch(
                 "TauCeti main", [*base, "--rev", revision, *(["--toolchain", toolchain] if toolchain else [])]
             )

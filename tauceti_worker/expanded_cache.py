@@ -506,6 +506,57 @@ def named_archives(pool, cwd, env):
     return names
 
 
+def _revision_map(path: Path) -> dict | None:
+    """A CI revision map as {input hash: archive}, or None unless every entry is one `.ltar`."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()[1:]  # the first line is Lake's schema date
+        rows = [json.loads(line) for line in lines if line.strip()]
+    except (OSError, ValueError):
+        return None
+    out = {}
+    for row in rows:
+        if not (isinstance(row, list) and len(row) == 2 and isinstance(row[0], str) and isinstance(row[1], str)):
+            return None
+        if not (HASH.fullmatch(row[0]) and ARTIFACT.fullmatch(row[1]) and row[1].endswith(".ltar")):
+            return None
+        out[row[0]] = row[1]
+    return out
+
+
+def install_local_revision(download: Path, revision: str, installed: str | None) -> int | None:
+    """Do what `lake cache get --rev <revision>` does when it has nothing to download, without Lake.
+
+    Lake reads a revision map already in the cache directory instead of downloading it, overwrites
+    one output description per entry, and downloads only the archives that are not there. The head
+    fetch has just written the descriptions of `installed`'s map, which shares most of main's (in one
+    fix round, 41,421 of main's 53,763 entries), yet Lake rewrites every one: about 17 s a round,
+    against 1.6 s to write the other 12,342. When `revision`'s map and every archive it adds are
+    already here, writing the entries that differ from `installed`'s leaves the directory exactly as
+    Lake would.
+
+    Returns how many descriptions were written, or None when Lake must run: no local map for either
+    revision, an entry other than a single archive, an archive to download, or no description from
+    the head fetch to copy Lake's service and scope fields from."""
+    maps = download / "revisions/TauCeti"
+    if not installed or not REVISION.fullmatch(revision):
+        return None
+    wanted = _revision_map(maps / f"{revision}.jsonl")
+    written = _revision_map(maps / f"{installed}.jsonl")
+    if wanted is None or not written:
+        return None
+    outputs = download / "outputs/TauCeti"
+    sample = next(iter(written))
+    row = read_json(outputs / f"{sample}.json")
+    if not isinstance(row, dict) or row.get("data") != written[sample]:
+        return None
+    changed = {key: archive for key, archive in wanted.items() if written.get(key) != archive}
+    if not all((download / "artifacts" / archive).is_file() for archive in set(changed.values())):
+        return None
+    for key, archive in changed.items():
+        atomic_json(outputs / f"{key}.json", {**row, "data": archive})
+    return len(changed)
+
+
 def expand(
     download,
     private,

@@ -686,6 +686,71 @@ class Cache(unittest.TestCase):
                 with cache.preparation(self.root, env):
                     self.fail("must not prepare across filesystems")
 
+    @unittest.skipUnless(shutil.which("lake"), "Lake needed to compare against its own cache get")
+    def test_local_main_install_leaves_what_lake_cache_get_leaves(self):
+        """With main's map and archives already local, Lake's `cache get --rev main` only rewrites
+        descriptions; the local install must leave the download directory exactly as Lake does."""
+        project = self.root / "project"
+        project.mkdir()
+        (project / "lakefile.toml").write_text('name = "TauCeti"\n')
+        git = ["git", "-C", str(project), "-c", "user.email=t@example.com", "-c", "user.name=t"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        revs = []
+        for message in ("pr base", "main"):
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", message], check=True)
+            revs.append(subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip())
+        installed, main = revs
+        h = [f"{i:016x}" for i in range(1, 5)]
+        a = [f"{i:016x}.ltar" for i in range(11, 16)]
+        maps = {installed: {h[0]: a[0], h[1]: a[1], h[2]: a[2]}, main: {h[0]: a[0], h[1]: a[3], h[3]: a[4]}}
+        config = self.root / "lake.toml"
+        config.write_text(
+            '[[cache.service]]\nname = "svc"\nkind = "s3"\n'
+            'artifactEndpoint = "http://127.0.0.1:9/a"\nrevisionEndpoint = "http://127.0.0.1:9/r"\n'
+        )
+
+        def seeded(name, archives=a):
+            download = self.root / name
+            for rev, rows in maps.items():
+                path = download / "revisions/TauCeti" / f"{rev}.jsonl"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("\n".join(['"2026-03-17"', *(json.dumps([k, v]) for k, v in rows.items())]) + "\n")
+            (download / "artifacts").mkdir(parents=True)
+            for archive in archives:
+                (download / "artifacts" / archive).write_bytes(archive.encode())
+            return download
+
+        def lake_get(download, rev):
+            env = {**os.environ, "LAKE_CONFIG": str(config), "LAKE_CACHE_DIR": str(download)}
+            subprocess.run(
+                ["lake", "cache", "get", "--service", "svc", "--repo", "Owner/TauCeti", "--rev", rev],
+                cwd=project,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+
+        def outputs(download):
+            return {p.name: json.loads(p.read_text()) for p in (download / "outputs/TauCeti").glob("*.json")}
+
+        by_lake = seeded("by-lake")
+        lake_get(by_lake, installed)
+        lake_get(by_lake, main)
+        local = seeded("local")
+        lake_get(local, installed)
+        self.assertEqual(cache.install_local_revision(local, main, installed), 2)
+        self.assertEqual(outputs(local), outputs(by_lake))
+        self.assertEqual(outputs(local)[h[1] + ".json"]["data"], a[3])  # main's archive wins, as in Lake
+
+        # Anything Lake would download, or a map it would have to fetch, is left to Lake.
+        missing = seeded("missing", archives=a[:4])
+        lake_get(missing, installed)
+        self.assertIsNone(cache.install_local_revision(missing, main, installed))
+        self.assertIsNone(cache.install_local_revision(local, "f" * 40, installed))
+        self.assertIsNone(cache.install_local_revision(local, main, None))
+
     @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "Lean/Lake needed for native fixture")
     def test_real_lake_restores_without_unpack_and_rebuild_preserves_other_worker(self):
         prefix = Path(subprocess.check_output(["lean", "--print-prefix"], text=True).strip())

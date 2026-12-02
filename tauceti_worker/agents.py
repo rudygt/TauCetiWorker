@@ -1863,6 +1863,8 @@ def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None
     """Fetch and hydrate shared artifacts before either normal work or recovery verification."""
     from . import expanded_cache
 
+    if expanded_cache.try_fastpath(cwd, env, report=report):
+        return
     prefix = json.loads(env.get("TAUCETI_SHARED_MATHLIB_VIEW", "[]"))
     wait = None
     with expanded_cache.preparation(
@@ -1893,6 +1895,7 @@ def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None
             wait = error  # finish preparation first: a later round keeps what was downloaded and hydrated
     if wait is not None:
         raise wait
+    expanded_cache.record_fastpath(cwd, env, report=report)
 
 
 def _cache_fetch(command: list[str], cwd: Path, env: dict, output, timeout: float | None) -> int:

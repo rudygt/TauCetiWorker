@@ -1019,6 +1019,126 @@ def same_filesystem(*paths):
         raise SharedLinkUnavailable(f"build cache paths are on different filesystems: {devices}")
 
 
+FASTPATH_TTL_SECONDS = 3600.0
+
+
+def _fastpath_receipt(pool: Path, private: Path) -> Path:
+    key = hashlib.sha256(str(private.resolve()).encode()).hexdigest()[:16]
+    return pool / "status" / f"fastpath-{key}.json"
+
+
+def _fastpath_fingerprint(cwd: Path, env: dict, pool: Path) -> dict | None:
+    """Strict fingerprint of every input that can invalidate a worker's hydrated TauCeti cache."""
+    cwd = Path(cwd)
+
+    def git(*args: str) -> str | None:
+        proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=15)
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    head = git("rev-parse", "HEAD")
+    base_ref = "origin/" + env.get("TAUCETI_BASE_BRANCH", os.environ.get("TAUCETI_BASE_BRANCH", "main"))
+    main = git("rev-parse", "--verify", base_ref) or ""
+    status = git("status", "--porcelain")
+    if not head or status is None or status != "":
+        return None
+    rev_map = pool / "revisions/TauCeti" / f"{head}.jsonl"
+    try:
+        rev_st = rev_map.stat()
+    except OSError:
+        return None
+    try:
+        toolchain = (cwd / "lean-toolchain").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    manifest_sha = ""
+    manifest_path = cwd / "lake-manifest.json"
+    if manifest_path.is_file():
+        manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    rejected_sig = None
+    rejected_path = pool / "canonical-v1" / "rejected.list"
+    with contextlib.suppress(OSError):
+        st = rejected_path.stat()
+        rejected_sig = [st.st_mtime_ns, st.st_size]
+    return {
+        "head": head,
+        "main": main,
+        "toolchain": toolchain,
+        "manifest_sha": manifest_sha,
+        "mathlib_view": env.get("TAUCETI_SHARED_MATHLIB_VIEW", ""),
+        "private": str(Path(env["LAKE_CACHE_DIR"]).resolve()),
+        "pool": str(pool.resolve()),
+        "rev_map": [rev_st.st_mtime_ns, rev_st.st_size],
+        "rejected": rejected_sig,
+    }
+
+
+def _fastpath_enabled(env: dict) -> bool:
+    return (
+        env.get("TAUCETI_LEANMR") == "1"
+        and env.get("TAUCETI_CACHE_FASTPATH", "1").lower() not in ("0", "false", "no", "off")
+        and env.get("TAUCETI_SHARED_ARTIFACTS", "1") != "0"
+        and env.get("LAKE_ARTIFACT_CACHE", "1").lower() not in ("0", "false", "no", "off")
+        and bool(env.get("LAKE_CACHE_DIR"))
+    )
+
+
+def try_fastpath(cwd: Path, env: dict, *, report: dict | None = None, now: float | None = None) -> bool:
+    """Skip redundant full-repo fetch/hydration when this worker already prepared the exact immutable HEAD."""
+    if not _fastpath_enabled(env):
+        return False
+    private = Path(env["LAKE_CACHE_DIR"])
+    pool = root(env)
+    outputs_dir = private / "outputs/TauCeti"
+    if not outputs_dir.is_dir():
+        return False
+    try:
+        if next(outputs_dir.iterdir(), None) is None:
+            return False
+    except OSError:
+        return False
+    receipt = read_json(_fastpath_receipt(pool, private))
+    if not receipt or not isinstance(receipt.get("fingerprint"), dict):
+        return False
+    ttl = float(env.get("TAUCETI_CACHE_FASTPATH_TTL_S", FASTPATH_TTL_SECONDS))
+    ts = time.time() if now is None else now
+    age = ts - float(receipt.get("at", 0))
+    if age < 0 or age > ttl:
+        return False
+    fp = _fastpath_fingerprint(cwd, env, pool)
+    if fp is None or fp != receipt["fingerprint"]:
+        return False
+    same_filesystem(pool, private, cwd)
+    pr_env = receipt.get("pr_cache_env")
+    if isinstance(pr_env, dict):
+        env.update({k: str(v) for k, v in pr_env.items() if k.startswith("TAUCETI_PR_CACHE_")})
+    if report is not None:
+        report.update(fastpath=True, hits=receipt.get("hits", 0), expanded=0, seconds=0.0)
+    log(f"expanded cache: fast-path reuse for {fp['head'][:10]} (verified {age:.0f}s ago; 0.0s preparation)")
+    return True
+
+
+def record_fastpath(cwd: Path, env: dict, *, report: dict | None = None, now: float | None = None) -> None:
+    """Persist a fast-path receipt after a clean, complete preparation for an immutable published HEAD."""
+    if not _fastpath_enabled(env):
+        return
+    if env.get("TAUCETI_PR_CACHE_INSTALLED") != "1" or env.get("TAUCETI_PR_CACHE_MISS") == "1":
+        return
+    private = Path(env["LAKE_CACHE_DIR"])
+    pool = root(env)
+    fp = _fastpath_fingerprint(cwd, env, pool)
+    if fp is None:
+        return
+    pr_env = {k: v for k, v in env.items() if k.startswith("TAUCETI_PR_CACHE_")}
+    payload = {
+        "at": time.time() if now is None else now,
+        "fingerprint": fp,
+        "pr_cache_env": pr_env,
+        "hits": (report or {}).get("hits", 0) + (report or {}).get("expanded", 0),
+    }
+    with contextlib.suppress(OSError):
+        atomic_json(_fastpath_receipt(pool, private), payload)
+
+
 def summary():
     rows = [read_json(path) for path in (root() / "status").glob("*.json")]
     rows = [row for row in rows if time.time() - row.get("at", 0) < 3 * 86400]

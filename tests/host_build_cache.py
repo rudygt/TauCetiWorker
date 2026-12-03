@@ -614,6 +614,14 @@ with tempfile.TemporaryDirectory() as tmp:
         # Only Lake's own `cache get`: other cache subcommands and builds run as before.
         assert lake("cache", "put", "x", view=view, installed=True).stdout.strip() == "real-lake cache put x"
         assert lake("build", "Foo", view=view, installed=True).stdout.strip() == "real-lake build Foo"
+    # Inside a shared view the agent's Lake never writes its artifact cache: Lake would copy up and
+    # copy every shared Mathlib output it touches. Outside one the setting passes through.
+    (real / "lake").write_text('#!/bin/sh\necho real-lake "$@" "cache=${LAKE_ARTIFACT_CACHE-unset}"\n')
+    with patch.dict(os.environ, {"LAKE_ARTIFACT_CACHE": "1"}):
+        assert lake("build", "Foo").stdout.strip() == "real-lake build Foo cache=unset"
+        assert lake("build", "Foo", installed=True).stdout.strip() == "real-lake build Foo cache=unset"
+        assert lake("build", "Foo", view=False, installed=True).stdout.strip() == "real-lake build Foo cache=1"
+    (real / "lake").write_text('#!/bin/sh\necho real-lake "$@"\n')
     # Outside a shared view the marker never brings in the Mathlib refusals.
     assert lake("exe", "cache", "get", view=False, installed=True).stdout.strip() == "real-lake exe cache get"
     assert lake("update", view=False, installed=True).stdout.strip() == "real-lake update"

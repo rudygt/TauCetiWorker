@@ -14,6 +14,10 @@ worker's trusted publisher, and the shared sources are read-only) and every spel
 archive extraction (`lake [opts] exe|exec [opts] [pkg/]cache [opts] get|get!|unpack|unpack!`): if
 the workspace's Mathlib pin still matches the shared entry there is nothing to fetch (exit 0); if
 it has moved, building would compile Mathlib privately, so the agent must stop and report (exit 1).
+Inside a shared Mathlib view it also runs Lake without `LAKE_ARTIFACT_CACHE`: Lake applies that
+setting to every package that does not choose for itself, so the agent's own `lake build` made each
+shared Mathlib output read-only (an overlay copy-up of the file) and copied it into the private cache,
+about 3 GiB per round. Unset, the cache stays readable: Lake still restores TauCeti's published outputs.
 `lake env CMD...` would put the toolchain's own `lake` first on CMD's PATH, so CMD runs with this
 wrapper restored in front. Everything else runs the real `lake` unchanged. This is a guard against
 accidental private copies, not the enforcement boundary: the per-round quota is.
@@ -147,6 +151,8 @@ def main(real, wrapper, args):
             file=sys.stderr,
         )
         return 0
+    if view:
+        os.environ.pop("LAKE_ARTIFACT_CACHE", None)
     if command and command[0] == "env" and len(words) > 1:
         cut = words[1]
         shim = 'PATH="$0:$PATH"; export PATH; exec "$@"'

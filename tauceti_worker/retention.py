@@ -974,7 +974,7 @@ def sweep(*, dry=False, now=None, diagnostics_only=False, shared=True, shared_co
         ):
             note(report, "removed", path)
         entries = shared_mathlib.layout(shared_mathlib.root()) / "entries"
-        if shared and not diagnostics_only and entries.is_dir():
+        if shared and not diagnostics_only and entries.is_dir() and not defer("native-mathlib"):
             # Native Mathlib (leanmr/native_mathlib.py) lives as long as its pool entry.
             from leanmr import native_mathlib
 

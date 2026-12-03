@@ -13,7 +13,7 @@ those lines before you edit near them. For an unknown identifier or constant it 
 Mathlib and Tau Ceti theorem names (`did you mean ...`).
 Without a live session it falls back to `lake build` on the same modules. When you change a
 statement, name or instance other modules use, run `lake build` on that module first, then check
-the modules that import it (`grep -rl "import TauCeti.Topology.CompactOpen" TauCeti`).
+the modules that import it (`grep -rlE "import (all )?TauCeti.Topology.CompactOpen" TauCeti`).
 
 To work on one proof step, ask the session instead of editing and re-checking:
 `__LEANMR_GOALS__ <File.lean> <LINE>` prints the goals before and after the tactic on that line,

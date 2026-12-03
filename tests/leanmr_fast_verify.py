@@ -316,6 +316,85 @@ class TestFastVerify(unittest.TestCase):
         with usage(need):
             fast_verify.require_space_for_full_build(tmp, "TauCeti", {})
 
+    def test_scoped_dot_notation_matches_the_official_lint_and_reads_only_changed_files(self) -> None:
+        import tauceti_tools
+
+        SCRIPTS = Path(tauceti_tools.__file__).parent / "assets/scripts"
+
+        tmp = Path(tempfile.mkdtemp(prefix="test-fv-dot-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for path, text in {
+            "Mathlib/Foo.lean": "namespace Foo\nend Foo\nnamespace Bar\nend Bar\n",
+            # A changes. Foo.bar is a finding; Bar.baz is not, because the unchanged C owns TauCeti.Bar.
+            "TauCeti/A.lean": "module\nnamespace TauCeti\ntheorem Foo.bar (x : Foo) : True := trivial\n"
+            "theorem Bar.baz (x : Bar) : True := trivial\nend TauCeti\n",
+            "TauCeti/C.lean": "module\nnamespace TauCeti\nstructure Bar : Type where\nend TauCeti\n",
+        }.items():
+            (tmp / path).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / path).write_text(text)
+        (tmp / "mods.txt").write_text("TauCeti.A\n")
+        (tmp / "baseline.txt").write_text("")
+        args = [
+            *("--baseline", tmp / "baseline.txt", "--mathlib-root", tmp / "Mathlib", "--source-root", tmp / "TauCeti"),
+            *("--context-cache", tmp / "context.json", "--only-modules", tmp / "mods.txt"),
+            *("--base-source-root", tmp / "TauCeti"),
+        ]
+        run = lambda *cmd: subprocess.run([sys.executable, *map(str, cmd)], capture_output=True, text=True)
+        official = run(SCRIPTS / "lint-dot-notation.py", *args)
+        entries = lambda: json.loads((tmp / "context.json").read_text())["entries"]
+        context = entries()  # the official lint's parsing context: every source's entry
+        driver = ROOT / "leanmr/dot_notation_scoped.py"
+        scoped = [driver, SCRIPTS, tmp / "cache", "manifest", "library", "--", *args]
+        first = run(*scoped)
+        self.assertEqual(official.returncode, 1, official.stderr)
+        self.assertIn("TauCeti.Foo.bar", official.stdout)
+        self.assertNotIn("TauCeti.Bar.baz", official.stdout)
+        drop = lambda out: [line for line in out.splitlines() if "parsed context" not in line]
+        self.assertEqual((first.returncode, drop(first.stdout)), (1, drop(official.stdout)), first.stderr)
+
+        # Warm: neither Mathlib nor an unchanged source is read again, and the official lint's
+        # parsing context keeps every entry (a narrowed run must not save over it).
+        shutil.rmtree(tmp / "Mathlib")
+        (tmp / "Mathlib").mkdir()
+        (tmp / "TauCeti/C.lean").chmod(0)
+        self.addCleanup((tmp / "TauCeti/C.lean").chmod, 0o644)
+        second = run(*scoped)
+        self.assertEqual((second.returncode, drop(second.stdout)), (1, drop(official.stdout)), second.stderr)
+        self.assertEqual(entries(), context)
+
+    def test_the_dot_notation_driver_runs_only_when_ownership_is_unchanged(self) -> None:
+        from tauceti_tools import local_scope
+        import tauceti_tools
+
+        SCRIPTS = Path(tauceti_tools.__file__).parent / "assets/scripts"
+
+        root = self._git_project()
+        (root / "lake-manifest.json").write_text("{}\n")
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "manifest"], check=True)
+        head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+        def command(text):
+            (root / "TauCeti/B.lean").write_text(text)
+            work = Path(tempfile.mkdtemp(dir=root))
+            ctx = fast_verify.Context(
+                root=root,
+                policy="ordinary",
+                selected={"mode": "scoped", "modules": ["TauCeti.B"], "changed": ["TauCeti/B.lean"], "merge_base": head},
+                official=SimpleNamespace(SCRIPTS=SCRIPTS, LEAN_ROOT="TauCeti", git=local_scope.git),
+                env={},
+                work=work,
+            )
+            cmd, tmp = fast_verify._dot_notation_command(ctx)
+            if tmp is not None:
+                tmp.cleanup()
+            return Path(cmd[1]).name
+
+        self.assertEqual(command("module\npublic import TauCeti.A\ntheorem t : True := trivial\n"), "dot_notation_scoped.py")
+        self.assertEqual(
+            command("module\nnamespace TauCeti\nstructure New : Type where\nend TauCeti\n"), "lint-dot-notation.py"
+        )
+
     @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "Lean/Lake needed for native fixture")
     def test_real_lake_readonly_cache_unpacks_ltar_without_writing_private_cache(self) -> None:
         prefix = Path(subprocess.check_output(["lean", "--print-prefix"], text=True).strip())

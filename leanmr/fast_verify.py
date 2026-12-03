@@ -679,7 +679,15 @@ def _run_captured(
 ) -> tuple[bytes, bytes]:
     """Run an official TauCetiTools script while capturing stdout/stderr for deterministic replay."""
     command = [sys.executable] if name.endswith(".py") else ["bash", "-o", "pipefail"]
-    cmd = [*command, str(ctx.official.SCRIPTS / name), *map(str, args)]
+    return _captured([*command, str(ctx.official.SCRIPTS / name), *map(str, args)], env, procs, procs_lock)
+
+
+def _captured(
+    cmd: list[str],
+    env: dict | None = None,
+    procs: list[subprocess.Popen] | None = None,
+    procs_lock: threading.Lock | None = None,
+) -> tuple[bytes, bytes]:
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if procs is not None and procs_lock is not None:
         with procs_lock:
@@ -698,8 +706,8 @@ def _style_captured(ctx: Context, procs: list[subprocess.Popen], lock: threading
     return _run_captured(ctx, "lint-style.sh", env=lint_env(ctx), procs=procs, procs_lock=lock)
 
 
-def _dot_notation_args(ctx: Context) -> tuple[list, tempfile.TemporaryDirectory | None]:
-    """Build `lint-dot-notation.py` arguments, using the current tree as base when ownership is unchanged."""
+def _dot_notation_command(ctx: Context) -> tuple[list[str], tempfile.TemporaryDirectory | None]:
+    """The dot-notation lint's command: `dot_notation_scoped.py` when the change leaves ownership alone."""
     lean_source = load_script(ctx.official.SCRIPTS, "lean_source.py")
     paths = [module_path(module) for module in (*ctx.modules, *ctx.deleted)]  # deletions change ownership too
 
@@ -721,16 +729,25 @@ def _dot_notation_args(ctx: Context) -> tuple[list, tempfile.TemporaryDirectory 
         "--context-cache",
         ctx.root / ".lake/dot-notation-context/context.json",
     ]
+    official = [sys.executable, ctx.official.SCRIPTS / "lint-dot-notation.py"]
     if owned(ctx.base_tree(paths)) == owned(ctx.root):
-        return [*common, "--only-modules", ctx.modules_file, "--base-source-root", library], None
+        args = [*common, "--only-modules", ctx.modules_file, "--base-source-root", library]
+        try:
+            keys = ctx.git("rev-parse", f"{ctx.merge_base}:lake-manifest.json", f"{ctx.merge_base}:{ctx.library}").split()
+        except subprocess.CalledProcessError:
+            return [*map(str, official), *map(str, args)], None
+        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "leanmr" / "dot-notation"
+        scoped = [sys.executable, HERE / "dot_notation_scoped.py", ctx.official.SCRIPTS, cache, *(k.decode() for k in keys)]
+        return [*map(str, scoped), "--", *map(str, args)], None
     if ctx.selected["mode"] != "scoped":
-        return common, None
+        return [*map(str, official), *map(str, common)], None
     tmp = tempfile.TemporaryDirectory(prefix="local-dot-notation-")
     directory = Path(tmp.name)
     archive = directory / "base.tar"
     archive.write_bytes(ctx.git("archive", ctx.merge_base, ctx.library))
     subprocess.run(["tar", "-xf", str(archive), "-C", str(directory)], check=True)
-    return [*common, "--only-modules", ctx.modules_file, "--base-source-root", directory / ctx.library], tmp
+    args = [*common, "--only-modules", ctx.modules_file, "--base-source-root", directory / ctx.library]
+    return [*map(str, official), *map(str, args)], tmp
 
 
 def dot_notation(ctx: Context) -> None:
@@ -739,20 +756,21 @@ def dot_notation(ctx: Context) -> None:
 
     The script reads the merge-base tree only to compare which namespaces TauCeti owns, a union
     over files. Unchanged files add the same paths to both sides, so when the changed files add the
-    same paths before and after, the current tree compares equal exactly as the base tree would.
+    same paths before and after, the current tree compares equal exactly as the base tree would,
+    and the whole library owns what it owned at the merge base (see `dot_notation_scoped.py`).
     """
-    args, tmp = _dot_notation_args(ctx)
+    cmd, tmp = _dot_notation_command(ctx)
     try:
-        ctx.official.run("lint-dot-notation.py", *args)
+        subprocess.run(cmd, check=True)
     finally:
         if tmp is not None:
             tmp.cleanup()
 
 
 def _dot_notation_captured(ctx: Context, procs: list[subprocess.Popen], lock: threading.Lock) -> tuple[bytes, bytes]:
-    args, tmp = _dot_notation_args(ctx)
+    cmd, tmp = _dot_notation_command(ctx)
     try:
-        return _run_captured(ctx, "lint-dot-notation.py", *args, procs=procs, procs_lock=lock)
+        return _captured(cmd, procs=procs, procs_lock=lock)
     finally:
         if tmp is not None:
             tmp.cleanup()

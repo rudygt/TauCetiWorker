@@ -10,19 +10,22 @@ AREA is a roadmap directory under the roadmap root (`LocallyCompactAbelianGroups
 sub-roadmap such as `HilbertModules/HeisenbergImprimitivity`).
 
 outline  prints the README's opening paragraph and every heading with its section id, line range
-         and size in tokens. For each section it lists the `Suggested.lean` declarations tagged
-         with it (`README §0.3`) and marks with `+` those whose name the TauCeti checkout in the
-         current directory already declares (a name match is a hint, not proof the target is done).
+         and size in tokens. Layers, parts and milestones carry their state from the roadmap's
+         STATUS.md assessment (done, partial with what remains, untouched), when it has one. For
+         each section it lists the `Suggested.lean` declarations tagged with it (`README §0.3`) and
+         marks with `+` those whose name the TauCeti checkout in the current directory already
+         declares (a name match is a hint, not proof the target is done).
          A very long outline keeps only its top heading levels; --depth N shows N levels.
-show     prints sections by id (`0.3`), heading words (`Weil's lemma`), `#N` from the outline, or
-         lines (`L280-315`), subsections included, followed by the `Suggested.lean` declarations
-         tagged with them.
+show     prints sections by id (`0.3`, `L2` for Layer 2), heading words (`Weil's lemma`), `#N`
+         from the outline, or lines (`L280-315`), subsections included, followed by the
+         `Suggested.lean` declarations tagged with them.
 grep     prints matching lines (a case-insensitive regex) with their section id and line number.
 areas    lists roadmaps whose name or title matches PATTERN (all of them without one).
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -32,8 +35,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 CHARS_PER_TOKEN = 3.6
-NUMBERED = re.compile(r"^(\d+(?:\.\d+)*)[.)]?\s")
-LAYER = re.compile(r"^(?:Layer|Part|Stage|Phase)\s+(\d+[A-Za-z]?)\b")
+NUMBERED = re.compile(r"^(\d+(?:\.\d+)*[a-z]?)[.)]?\s")
+LAYER = re.compile(r"^(Layer|Part|Stage|Phase|Milestone)\s+(\d+(?:\.\d+)*[A-Za-z]?)(?![\w.])", re.IGNORECASE)
+COVERAGE = re.compile(r"<!--\s*tauceti-coverage:v1\s+(\{.*?\})\s*-->", re.DOTALL)
+STATUS_MARK = re.compile(r"<!--\s*tauceti-status:v1\s+(\{.*?\})\s*-->")
 SECTION_REF = re.compile(r"§\s?(\d+(?:\.\d+)*)")
 DECL = re.compile(
     r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|public|nonrec|partial|unsafe|scoped)\s+)*"
@@ -82,7 +87,7 @@ def sections(lines: list[str]) -> list[Section]:
         if m := NUMBERED.match(title):
             sec.ident = m.group(1)
         elif m := LAYER.match(title):
-            sec.ident = m.group(1)
+            sec.ident = m.group(1)[0].upper() + m.group(2)
         out.append(sec)
     for i, sec in enumerate(out):
         nxt = next((s.start for s in out[i + 1:] if s.level <= sec.level), len(lines) + 1)
@@ -121,6 +126,49 @@ def suggested(path: Path) -> dict[str, list[tuple[str, str]]]:
             doc = [] if not line.lstrip().startswith("--") else doc
         i += 1
     return out
+
+
+def move_layer_tags(secs: list[Section], tagged: dict[str, list]) -> dict[str, list]:
+    """Move a bare `§2` tag to `Layer 2`'s `L2` id when no numbered heading is `2`."""
+    numbered = {s.ident for s in secs}
+    for s in secs:
+        if s.ident[:1].isalpha() and s.ident[1:] in tagged and s.ident[1:] not in numbered:
+            tagged.setdefault(s.ident, []).extend(tagged.pop(s.ident[1:]))
+    return tagged
+
+
+def unit_key(text: str) -> tuple[str, str] | None:
+    """`("L", "4.5a")` for `Layer 4.5a`, `L4.5a` or a heading `Layer 4.5a: ...`."""
+    m = re.match(r"\s*(layer|part|stage|phase|milestone|l)\s*(\d+(?:\.\d+)*[a-z]?)(?![\w.])", text, re.IGNORECASE)
+    return (m.group(1)[0].upper(), m.group(2).lower()) if m else None
+
+
+def coverage(folder: Path) -> tuple[dict, dict[tuple[str, str], dict]]:
+    """The STATUS.md assessment: its header fields, and each layer's row by `unit_key`."""
+    data: dict = {}
+    try:
+        text = (folder / "STATUS.md").read_text(errors="replace")
+    except OSError:
+        return data, {}
+    for mark in (STATUS_MARK, COVERAGE):
+        found = mark.findall(text)
+        if len(found) == 1:  # an index roadmap's STATUS.md gathers its sub-roadmaps' markers
+            try:
+                data.update(json.loads(found[0]))
+            except ValueError:
+                pass
+    data["tokens"] = tokens(text)
+    rows = {}
+    for row in data.get("layers") or []:
+        key = unit_key(str(row.get("id", "")))
+        if key:
+            rows[key] = row
+    return data, rows
+
+
+def blob_sha(path: Path) -> str:
+    raw = path.read_bytes()
+    return hashlib.sha1(b"blob %d\0" % len(raw) + raw).hexdigest()
 
 
 def declared_names(checkout: Path) -> set[str]:
@@ -168,6 +216,8 @@ def find(secs: list[Section], key: str, nlines: int) -> tuple[int, int, str]:
         hit = [s for s in secs if s.index == int(m.group(1))]
     else:
         hit = [s for s in secs if s.ident == key.lstrip("§")]
+        if not hit and re.fullmatch(r"\d+(?:\.\d+)*[A-Za-z]?", key):
+            hit = [s for s in secs if s.ident[1:] == key and s.ident[:1].isalpha()]
         if not hit:
             words = key.lower()
             hit = [s for s in secs if words in s.title.lower()]
@@ -193,7 +243,7 @@ def outline(root: Path, area: str, checkout: Path, depth: int | None = None) -> 
     text = (folder / "README.md").read_text(errors="replace")
     lines = text.splitlines()
     secs = sections(lines)
-    tagged = suggested(folder / "Suggested.lean")
+    tagged = move_layer_tags(secs, suggested(folder / "Suggested.lean"))
     have = declared_names(checkout) if tagged else set()
     rel = folder.relative_to(root) if folder.is_relative_to(root) else folder
     print(f"{rel}/README.md: {len(lines)} lines, ~{ktok(tokens(text))} tokens. "
@@ -205,6 +255,22 @@ def outline(root: Path, area: str, checkout: Path, depth: int | None = None) -> 
     links = sorted(set(re.findall(r"\]\(\.\./([^)#]+?)/README\.md", text)))
     if links:
         print("Links to roadmaps: " + ", ".join(links))
+    assessed, states = coverage(folder)
+    if assessed:
+        when = f"TauCeti {str(assessed.get('to_sha', '?'))[:7]}" + (f", {str(assessed['ts'])[:10]}" if assessed.get("ts") else "")
+        line = f"STATUS.md (~{ktok(assessed['tokens'])} tokens) says what is built as of {when}"
+        if states:
+            counts: dict[str, int] = {}
+            for row in states.values():
+                counts[str(row.get("state"))] = counts.get(str(row.get("state")), 0) + 1
+            line += ": layers " + ", ".join(f"{n} {state}" for state, n in sorted(counts.items(), key=lambda kv: -kv[1]))
+            if states.keys() & {unit_key(s.title) for s in secs}:
+                line += "; each layer's state is under its heading below"
+            else:
+                line += f" (ids {', '.join(str(r.get('id')) for r in states.values())}; no heading matches them)"
+            if assessed.get("readme_sha") and assessed["readme_sha"] != blob_sha(folder / "README.md"):
+                line += ". The README changed after that assessment"
+        print(line + ". Later merges are not in it.")
     total = sum(len(v) for v in tagged.values())
     if tagged:
         done = sum(1 for v in tagged.values() for name, _ in v if name.rpartition(".")[2] in have)
@@ -233,6 +299,11 @@ def outline(root: Path, area: str, checkout: Path, depth: int | None = None) -> 
         ident = s.ident or f"#{s.index}"
         heading = "  " * max(0, s.level - 2) + s.title
         print(f"{ident:>9}  {s.start:>5}-{s.end:<5} {ktok(size):>6}  {heading[:88]}")
+        row = states.get(unit_key(s.title)) if states else None
+        if row:
+            remaining = str(row.get("remaining") or "")
+            note = f": remaining {remaining[:160]}{'…' if len(remaining) > 160 else ''}" if remaining else ""
+            print(f"{'':>9}  {'':>11} {'':>6}    [{row.get('state')}{note}]")
         if s.ident and s.ident in tagged:
             names = [(n, n.rpartition(".")[2] in have) for n, _ in tagged[s.ident]]
             shown = ", ".join(f"{'+' if ok else ''}{n}" for n, ok in names[:6])
@@ -244,7 +315,7 @@ def show(root: Path, area: str, keys: list[str], with_suggested: bool) -> None:
     folder = resolve(root, area)
     lines = (folder / "README.md").read_text(errors="replace").splitlines()
     secs = sections(lines)
-    tagged = suggested(folder / "Suggested.lean") if with_suggested else {}
+    tagged = move_layer_tags(secs, suggested(folder / "Suggested.lean")) if with_suggested else {}
     for key in keys:
         a, b, label = find(secs, key, len(lines))
         print(f"===== {folder.name}/README.md {a}-{b}: {label}")

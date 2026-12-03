@@ -2,6 +2,9 @@
 """scripts/leanmr-check: applies Lean's own fixes, keeps them only when the re-check adds nothing,
 and names close declarations for an unknown identifier. The session is a scripted stand-in."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import os
 import shutil
 import sqlite3
@@ -11,8 +14,6 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
-
-import _isolated_state  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or Path.home() / "repos/misc/leanmr/src")

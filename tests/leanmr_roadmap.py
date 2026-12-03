@@ -2,6 +2,9 @@
 """scripts/leanmr-roadmap reads a roadmap by outline, sections and grep; the roadmap prompt
 points LeanMR rounds at it and keeps the read-in-full instruction otherwise."""
 
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import os
 import shutil
 import subprocess
@@ -10,8 +13,6 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-
-import _isolated_state  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -50,6 +51,12 @@ Consume [Gadgets](../Gadgets/README.md) Layer 2.
 `frob_le` is owned here.
 """
 
+STATUS = """<!--tauceti-status:v1 {"roadmap":"Widgets","to_sha":"abc1234def","ts":"2026-11-20T10:00:00Z"}-->
+# Status: Widgets
+
+<!--tauceti-coverage:v1 {"layers":[{"id":"Layer 0","state":"done"},{"id":"Layer 1","remaining":"the uses of 1.1","state":"partial"}],"readme_sha":"0000","roadmap":"Widgets","to_sha":"abc1234def"}-->
+"""
+
 SUGGESTED = """import Mathlib
 
 /-- The widget group (README §0.1). -/
@@ -69,6 +76,7 @@ class TestLeanmrRoadmap(unittest.TestCase):
         (self.roadmaps / "Widgets").mkdir(parents=True)
         (self.roadmaps / "Widgets/README.md").write_text(README)
         (self.roadmaps / "Widgets/Suggested.lean").write_text(SUGGESTED)
+        (self.roadmaps / "Widgets/STATUS.md").write_text(STATUS)
         (self.roadmaps / "Gadgets/Sub").mkdir(parents=True)
         (self.roadmaps / "Gadgets/README.md").write_text("# Roadmap: gadgets\n\nGadgets.\n")
         (self.roadmaps / "Gadgets/Sub/README.md").write_text("# Roadmap: sub-gadgets\n\nSmall.\n")
@@ -102,12 +110,25 @@ class TestLeanmrRoadmap(unittest.TestCase):
         self.assertIn("targets 1/1: +widgetGroup", text)
         self.assertIn("targets 0/1: frob_le", text)
 
+    def test_outline_carries_the_status_assessment_per_layer(self) -> None:
+        text = self.run_tool("outline", "Widgets").stdout
+        self.assertIn("as of TauCeti abc1234, 2026-11-20: layers 1 done, 1 partial", text)
+        self.assertIn("The README changed after that assessment", text)  # readme_sha differs
+        lines = text.splitlines()
+        layer0 = next(i for i, ln in enumerate(lines) if ln.strip().startswith("L0 "))
+        self.assertEqual(lines[layer0 + 1].strip(), "[done]")
+        layer1 = next(i for i, ln in enumerate(lines) if ln.strip().startswith("L1 "))
+        self.assertEqual(lines[layer1 + 1].strip(), "[partial: remaining the uses of 1.1]")
+        (self.roadmaps / "Widgets/STATUS.md").unlink()
+        self.assertNotIn("STATUS.md", self.run_tool("outline", "Widgets").stdout)
+
     def test_show_by_id_words_index_and_lines(self) -> None:
         by_id = self.run_tool("show", "Widgets", "0.2").stdout
         self.assertIn("Prove `frob_le`", by_id)
         self.assertNotIn("Define `widgetGroup`", by_id)
         self.assertIn("theorem frob_le (n : ℕ) : n ≤ n := by", by_id)  # its Suggested.lean statement
-        layer = self.run_tool("show", "Widgets", "0", "--no-suggested").stdout  # a layer with its subsections
+        layer = self.run_tool("show", "Widgets", "L0", "--no-suggested").stdout  # a layer with its subsections
+        self.assertEqual(layer, self.run_tool("show", "Widgets", "0", "--no-suggested").stdout)
         self.assertIn("Define `widgetGroup`", layer)
         self.assertIn("Prove `frob_le`", layer)
         self.assertNotIn("Consume [Gadgets]", layer)

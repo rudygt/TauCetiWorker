@@ -101,6 +101,7 @@ RUN_STDLIB=(
   leanmr_fast_verify.py
   leanmr_check_wrapper.py
   leanmr_roadmap.py
+  leanmr_session.py
   canonical_store.py
   cache_storage.py
   local_lint.py

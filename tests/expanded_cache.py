@@ -164,9 +164,12 @@ class Cache(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             cache.hydrate(entry, private, "d" * 16, remembered=later, private_mappings={})
 
-    def _trace(self, checkout, module, dep, outputs):
+    def _trace(self, checkout, module, dep, outputs, *, local_build=False):
         trace = checkout / ".lake/build/lib/lean" / (module + ".trace")
-        atomic_json(trace, dict(schemaVersion="2025-09-10", depHash=dep, outputs=outputs))
+        payload = dict(schemaVersion="2025-09-10", depHash=dep, outputs=outputs)
+        if local_build:
+            payload.update(synthetic=False, inputs=[], log=[{"message": ".> lean"}])
+        atomic_json(trace, payload)
         for name in cache.descriptions(outputs):
             extension = name.split(".", 1)[1]
             base = checkout / ".lake/build" / ("lib/lean" if extension in ("olean", "ilean") else "ir")
@@ -217,15 +220,17 @@ class Cache(unittest.TestCase):
             "b" * 16: dict(data=unexpanded),
             "c" * 16: dict(data=ci["l"]),
         }
-        disagreeing = self._trace(checkout, "A/Disagreeing", "a" * 16, local)
+        disagreeing = self._trace(checkout, "A/Disagreeing", "a" * 16, local, local_build=True)
         agreeing = self._trace(checkout, "A/Agreeing", "c" * 16, {k: v for k, v in ci.items() if k != "l"})
-        unknown = self._trace(checkout, "A/Unknown", "b" * 16, local)
+        unknown = self._trace(checkout, "A/Unknown", "b" * 16, local, local_build=True)
+        unpacked = self._trace(checkout, "A/Unpacked", "b" * 16, local)
         restored = self._trace(checkout, "A/Restored", "b" * 16, dict(local, l=unexpanded))
-        own = self._trace(checkout, "A/Own", "d" * 16, local)
+        own = self._trace(checkout, "A/Own", "d" * 16, local, local_build=True)
         report = {}
         cache.drop_disagreeing_traces(checkout, cache.PublishedOutputs(self.pool, manifest), report)
         self.assertEqual(
-            [t.exists() for t in (disagreeing, agreeing, unknown, restored, own)], [False, True, False, True, True]
+            [t.exists() for t in (disagreeing, agreeing, unknown, unpacked, restored, own)],
+            [False, True, False, True, True, True],
         )
         self.assertEqual(report["ci_disagreeing_removed"], 2)
 
@@ -1016,6 +1021,75 @@ class Cache(unittest.TestCase):
         self.assertIsInstance(json.loads(mapping.read_text())["data"], dict)
         self.assertFalse((self.pool / "entries" / archive_hash).exists())
         self.assertEqual(list((self.pool / "downloads").glob("prepare-*")), [])
+
+    def test_on_demand_drop_disagreeing_keeps_unpacked_ci_traces_and_drops_local_builds(self):
+        """In on-demand mode, a trace unpacked by `leantar -x` has no 'l' key and no local build
+        fields ('inputs', 'log', 'synthetic') and must be kept; a real local build of a CI-published
+        input hash must still be dropped."""
+        checkout = self.root / "checkout"
+        lib = checkout / ".lake/build/lib/lean/TauCeti"
+        lib.mkdir(parents=True)
+        h_ci_unpacked = "a" * 16
+        h_ci_priv = "b" * 16
+        h_local = "c" * 16
+        archive_a = "1" * 16 + ".ltar"
+        archive_b = "2" * 16 + ".ltar"
+        archive_c = "3" * 16 + ".ltar"
+        manifest = {
+            h_ci_unpacked: {"data": archive_a},
+            h_ci_priv: {"data": archive_b},
+            h_local: {"data": archive_c},
+        }
+        private = self.root / "private_ondemand"
+        ci_b_outputs = {
+            "m": True,
+            "o": ["4" * 16 + ".olean", "5" * 16 + ".olean.server", "6" * 16 + ".olean.private"],
+            "i": "7" * 16 + ".ilean",
+            "rs": "8" * 16 + ".ir.sig",
+            "r": "9" * 16 + ".ir",
+            "c": "0" * 16 + ".c",
+            "l": archive_b,
+        }
+        atomic_json(private / "outputs/TauCeti" / f"{h_ci_priv}.json", {"data": ci_b_outputs})
+        # 1. CI-unpacked trace with NO private dict (e.g. read-only cache mode) -> must stay.
+        (lib / "UnpackedRO.trace").write_text(
+            json.dumps(
+                {
+                    "schemaVersion": "2025-09-10",
+                    "depHash": h_ci_unpacked,
+                    "outputs": {k: v for k, v in ci_b_outputs.items() if k != "l"},
+                }
+            )
+        )
+        # 2. CI-unpacked trace whose private mapping has dict+l -> matches exact hashes, must stay.
+        (lib / "UnpackedRW.trace").write_text(
+            json.dumps(
+                {
+                    "schemaVersion": "2025-09-10",
+                    "depHash": h_ci_priv,
+                    "outputs": {k: v for k, v in ci_b_outputs.items() if k != "l"},
+                }
+            )
+        )
+        # 3. Genuine local build trace (has synthetic/inputs/log, no 'l') for CI-published input -> must drop.
+        (lib / "LocalBuild.trace").write_text(
+            json.dumps(
+                {
+                    "schemaVersion": "2025-09-10",
+                    "depHash": h_local,
+                    "synthetic": False,
+                    "inputs": [],
+                    "log": [{"message": ".> lean"}],
+                    "outputs": {k: v for k, v in ci_b_outputs.items() if k != "l"},
+                }
+            )
+        )
+        report = {}
+        cache.drop_disagreeing_traces(checkout, cache.PublishedOutputs(self.pool, manifest, private=private), report)
+        self.assertEqual(report["ci_disagreeing_removed"], 1)
+        self.assertTrue((lib / "UnpackedRO.trace").is_file())
+        self.assertTrue((lib / "UnpackedRW.trace").is_file())
+        self.assertFalse((lib / "LocalBuild.trace").is_file())
 
     def test_unknown_expansion_mode_is_refused(self):
         with self.assertRaisesRegex(ValueError, "expected one of upfront, background, on-demand"):

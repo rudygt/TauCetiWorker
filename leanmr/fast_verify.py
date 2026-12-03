@@ -74,24 +74,28 @@ _COMMENT_EDGE = re.compile(r"/-|-/")
 _HEADER_WORDS = {"module", "prelude", "public", "meta"}
 
 
-def header_imports(text: str, complete: bool) -> list[str] | None:
-    """Modules named by `import` in a Lean header (`module`, `prelude`, `[public] [meta] import [all] M`).
+def header_import_edges(text: str, complete: bool) -> tuple[bool, list[tuple[str, bool, bool, bool]]] | None:
+    """Parse a Lean header into `(is_module, [(module, is_public, is_meta, is_all), ...])`.
 
     Returns None when `text` is a prefix that ends before the header does. Comments are skipped,
     so a module docstring does not end the header here as it does in Lean: that can only add
     imports Lean rejects, which enlarges the importer closure but never shrinks it.
     """
-    imports: list[str] = []
+    edges: list[tuple[str, bool, bool, bool]] = []
+    is_module = False
+    is_public = False
+    is_meta = False
+    is_all = False
     expecting_name = False
     position = 0
     while True:
         position = _SPACE.match(text, position).end()
         if position == len(text):
-            return imports if complete else None
+            return (is_module, edges) if complete else None
         if text.startswith("--", position):
             end = text.find("\n", position)
             if end == -1:
-                return imports if complete else None
+                return (is_module, edges) if complete else None
             position = end
             continue
         if text.startswith("/-", position):
@@ -99,41 +103,66 @@ def header_imports(text: str, complete: bool) -> list[str] | None:
             while depth:
                 edge = _COMMENT_EDGE.search(text, position)
                 if edge is None:
-                    return imports if complete else None
+                    return (is_module, edges) if complete else None
                 depth += 1 if edge.group() == "/-" else -1
                 position = edge.end()
             continue
         token = _TOKEN.match(text, position)
         if token is None:
-            return imports
+            return (is_module, edges)
         if token.end() == len(text) and not complete:
             return None
         position = token.end()
         word = token.group()
         if expecting_name:
-            if word != "all":
-                imports.append(word.replace("«", "").replace("»", ""))
+            if word == "all":
+                is_all = True
+            else:
+                edges.append((word.replace("«", "").replace("»", ""), is_public, is_meta, is_all))
                 expecting_name = False
+                is_public = is_meta = is_all = False
+        elif word == "module":
+            is_module = True
+        elif word == "public":
+            is_public = True
+        elif word == "meta":
+            is_meta = True
         elif word == "import":
             expecting_name = True
-        elif word not in _HEADER_WORDS:
-            return imports
+        elif word == "prelude":
+            pass
+        else:
+            return (is_module, edges)
 
 
-def read_imports(read: Callable[[int | None], bytes]) -> list[str]:
+def header_imports(text: str, complete: bool) -> list[str] | None:
+    """Modules named by `import` in a Lean header (`module`, `prelude`, `[public] [meta] import [all] M`)."""
+    parsed = header_import_edges(text, complete)
+    return None if parsed is None else [name for name, *_ in parsed[1]]
+
+
+def read_import_edges(read: Callable[[int | None], bytes]) -> tuple[bool, list[tuple[str, bool, bool, bool]]]:
     head = read(HEADER_PREFIX)
-    found = header_imports(head.decode("utf-8", "replace"), complete=len(head) < HEADER_PREFIX)
+    found = header_import_edges(head.decode("utf-8", "replace"), complete=len(head) < HEADER_PREFIX)
     if found is None:
-        found = header_imports(read(None).decode("utf-8", "replace"), complete=True)
+        found = header_import_edges(read(None).decode("utf-8", "replace"), complete=True)
     return found
 
 
-def file_imports(path: Path) -> list[str]:
+def file_import_edges(path: Path) -> tuple[bool, list[tuple[str, bool, bool, bool]]]:
     def read(size):
         with path.open("rb") as stream:
             return stream.read(size if size is not None else -1)
 
-    return read_imports(read)
+    return read_import_edges(read)
+
+
+def read_imports(read: Callable[[int | None], bytes]) -> list[str]:
+    return [name for name, *_ in read_import_edges(read)[1]]
+
+
+def file_imports(path: Path) -> list[str]:
+    return [name for name, *_ in file_import_edges(path)[1]]
 
 
 class Phase(NamedTuple):
@@ -150,6 +179,8 @@ class Context:
     env: dict
     work: Path
     build_scope: int = 0
+    full_affected: int = 0
+    build_waves: int = 0
 
     @property
     def merge_base(self) -> str:
@@ -200,12 +231,39 @@ class Context:
             subprocess.run(["tar", "-xf", "-", "-C", str(directory)], input=archive, check=True)
         return directory
 
+    def classify_edges(
+        self, is_module: bool, edges: list[tuple[str, bool, bool, bool]]
+    ) -> list:
+        """Compact `[prop_imports, priv_imports, all_imports]` filtered to this library.
+
+        Mirrors Lake's `ModuleImportInfo.addImport`:
+        - `prop`: edges that propagate transitively (`public`, `meta`, `import all`, or any import of a non-module).
+        - `priv`: plain private non-meta, non-all imports of a `module` file (do not enter `transTrace`).
+        - `all`: edges that observe `.olean.private` (`import all`, or any import of a non-module).
+        """
+        root = self.official.LEAN_ROOT
+        prop: set[str] = set()
+        priv: set[str] = set()
+        imp_all: set[str] = set()
+        for name, is_pub, is_meta, is_all in edges:
+            if not (name == root or name.startswith(root + ".")):
+                continue
+            if (not is_module) or is_all:
+                imp_all.add(name)
+                prop.add(name)
+            elif is_pub or is_meta:
+                prop.add(name)
+            else:
+                priv.add(name)
+        priv -= prop
+        return [sorted(prop), sorted(priv), sorted(imp_all)]
+
     @cached_property
-    def base_graph(self) -> dict[str, list[str]]:
-        """Library imports of every merge-base source, cached on disk by the library's Git tree."""
+    def base_graph_edges(self) -> dict[str, list]:
+        """Typed library imports `[prop, priv, all]` of every merge-base source, cached by Git tree."""
         trees = self.git("rev-parse", f"{self.merge_base}:{self.library}", f"{self.merge_base}:{self.library}.lean")
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "leanmr" / "import-graph"
-        path = cache / (hashlib.sha256(trees).hexdigest()[:32] + ".json")
+        path = cache / ("v2-" + hashlib.sha256(trees).hexdigest()[:32] + ".json")
         try:
             return json.loads(path.read_text())
         except (OSError, ValueError):
@@ -215,10 +273,10 @@ class Context:
         for source in self.base_sources:
             if source in changed:
                 blob = self.git("show", f"{self.merge_base}:{source}")
-                imports = read_imports(lambda size, blob=blob: blob if size is None else blob[:size])
+                is_mod, edges = read_import_edges(lambda size, blob=blob: blob if size is None else blob[:size])
             else:
-                imports = file_imports(self.root / source)
-            graph[module_name(source)] = self.library_imports(imports)
+                is_mod, edges = file_import_edges(self.root / source)
+            graph[module_name(source)] = self.classify_edges(is_mod, edges)
         cache.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile("w", dir=cache, suffix=".tmp", delete=False) as stream:
             json.dump(graph, stream)
@@ -227,24 +285,44 @@ class Context:
             stale.unlink(missing_ok=True)
         return graph
 
+    @cached_property
+    def base_graph(self) -> dict[str, list[str]]:
+        """Library imports of every merge-base source."""
+        return {mod: sorted(set(entry[0]) | set(entry[1])) for mod, entry in self.base_graph_edges.items()}
+
     def library_imports(self, imports: list[str]) -> list[str]:
         root = self.official.LEAN_ROOT
         return sorted({name for name in imports if name == root or name.startswith(root + ".")})
 
     @cached_property
+    def current_importers(self) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, list[str]]]:
+        """Reverse import maps `(prop_imp, priv_imp, all_imp)` reflecting the current working tree."""
+        graph = dict(self.base_graph_edges)
+        for module in self.modules:
+            is_mod, edges = file_import_edges(self.root / module_path(module))
+            graph[module] = self.classify_edges(is_mod, edges)
+        prop_imp: dict[str, list[str]] = {}
+        priv_imp: dict[str, list[str]] = {}
+        all_imp: dict[str, list[str]] = {}
+        for module, entry in graph.items():
+            prop, priv, imp_all = entry
+            for dep in prop:
+                prop_imp.setdefault(dep, []).append(module)
+            for dep in priv:
+                priv_imp.setdefault(dep, []).append(module)
+            for dep in imp_all:
+                all_imp.setdefault(dep, []).append(module)
+        return prop_imp, priv_imp, all_imp
+
+    @cached_property
     def affected_modules(self) -> list[str]:
         """The changed modules and every module that imports one of them, transitively."""
-        graph = dict(self.base_graph)
-        for module in self.modules:
-            graph[module] = self.library_imports(file_imports(self.root / module_path(module)))
-        importers: dict[str, list[str]] = {}
-        for module, imports in graph.items():
-            for imported in imports:
-                importers.setdefault(imported, []).append(module)
+        prop_imp, priv_imp, _ = self.current_importers
         affected = set(self.modules)
         queue = deque(affected)
         while queue:
-            for importer in importers.get(queue.popleft(), ()):
+            cur = queue.popleft()
+            for importer in (*prop_imp.get(cur, ()), *priv_imp.get(cur, ())):
                 if importer not in affected:
                     affected.add(importer)
                     queue.append(importer)
@@ -305,14 +383,227 @@ def sources(ctx: Context) -> None:
     print("local-sources: PASS", flush=True)
 
 
+def _readonly_cache_env(env: dict) -> dict:
+    """Keep Lake's artifact cache readable (restores/unpacks CI caches) without writing back to it.
+
+    In Lake v4.37, leaving `LAKE_ARTIFACT_CACHE` unset makes `isArtifactCacheReadable` default to
+    `true` while `isArtifactCacheWritable` defaults to `false`. That stops Lake from `chmod`ing
+    and copying read-only shared Mathlib files into the OverlayFS upper layer and
+    `LAKE_CACHE_DIR/artifacts/`, and stops unpacked CI `.ltar` outputs from duplicating into the
+    private cache. Explicit opt-outs (`0`/`false`/`no`/`off`) and `TAUCETI_VERIFY_CACHE_WRITABLE=1`
+    are honored unchanged.
+    """
+    out = dict(env)
+    if out.get("TAUCETI_VERIFY_CACHE_WRITABLE", "").strip().lower() in ("1", "true", "yes", "on"):
+        return out
+    val = out.get("LAKE_ARTIFACT_CACHE")
+    if val is not None and val.strip().lower() not in ("0", "false", "no", "off", ""):
+        out.pop("LAKE_ARTIFACT_CACHE", None)
+    return out
+
+
+def _load_ci_dep_hashes(env: dict, library: str) -> frozenset[str]:
+    """Input hashes published in CI revision maps under `LAKE_CACHE_DIR`."""
+    cache_dir = env.get("LAKE_CACHE_DIR")
+    if not cache_dir:
+        return frozenset()
+    rev_dir = Path(cache_dir) / "revisions" / library
+    if not rev_dir.is_dir():
+        return frozenset()
+    try:
+        maps = sorted(rev_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return frozenset()
+    hashes: set[str] = set()
+    for path in maps:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in text.splitlines()[1:]:
+            # Fast path for standard Lake revision map rows: ["<16-hex>","<archive>.ltar"]
+            if len(line) >= 20 and line[0] == "[" and line[1] == '"' and line[18] == '"':
+                hashes.add(line[2:18])
+                continue
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, list) and len(row) >= 1 and isinstance(row[0], str):
+                hashes.add(row[0])
+    return frozenset(hashes)
+
+
+def _trace_signatures(
+    root: Path, module: str, ci_hashes: frozenset[str]
+) -> tuple[bool, tuple | None, tuple | None]:
+    """Return `(is_ci_restored, pub_sig, full_sig)` from a module's checkout `.trace` file.
+
+    `pub_sig` covers `(olean, ir.sig, ir)` — everything observed by plain, `public`, and `meta`
+    importers (`artsTrace`, `metaArtsTrace`, `irSigArtsTrace`).
+    `full_sig` additionally includes `(olean.server, olean.private)` for `import all` / non-modules.
+    """
+    trace_path = root / ".lake/build/lib/lean" / (module.replace(".", "/") + ".trace")
+    try:
+        row = json.loads(trace_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, None, None
+    dep_hash = row.get("depHash")
+    out = row.get("outputs")
+    if not isinstance(dep_hash, str) or not isinstance(out, dict):
+        return False, None, None
+    oleans = out.get("o")
+    if not isinstance(oleans, list) or not oleans:
+        return False, None, None
+    olean = oleans[0]
+    olean_server = oleans[1] if len(oleans) > 1 else None
+    olean_private = oleans[2] if len(oleans) > 2 else None
+    ir_sig = out.get("rs")
+    ir = out.get("r")
+    pub_sig = (olean, ir_sig, ir)
+    full_sig = (olean, olean_server, olean_private, ir_sig, ir)
+    # A trace came straight from CI iff its depHash is in CI's revision maps AND either Lake
+    # restored it via `writeFetchTrace` ("l" in outputs) or `leantar -x` unpacked it (stripped of
+    # local `buildAction` keys "inputs"/"log"/"synthetic").
+    is_ci = dep_hash in ci_hashes and (
+        out.get("l") is not None or not any(k in row for k in ("inputs", "log", "synthetic"))
+    )
+    return is_ci, pub_sig, full_sig
+
+
+def _expand_wave(
+    pub_seeds: set[str],
+    all_seeds: set[str],
+    already: set[str],
+    prop_imp: dict[str, list[str]],
+    priv_imp: dict[str, list[str]],
+    all_imp: dict[str, list[str]],
+) -> tuple[set[str], set[str]]:
+    """Expand one wave: transitive `prop` closure + 1 hop of plain-private `boundary` leaves."""
+    pub_wave: set[str] = set()
+    queue: deque[str] = deque()
+    for seed in pub_seeds:
+        for imp in prop_imp.get(seed, ()):
+            if imp not in already and imp not in pub_wave:
+                pub_wave.add(imp)
+                queue.append(imp)
+    for seed in all_seeds:
+        for imp in all_imp.get(seed, ()):
+            if imp not in already and imp not in pub_wave:
+                pub_wave.add(imp)
+                queue.append(imp)
+    while queue:
+        cur = queue.popleft()
+        for imp in prop_imp.get(cur, ()):
+            if imp not in already and imp not in pub_wave:
+                pub_wave.add(imp)
+                queue.append(imp)
+    boundary: set[str] = set()
+    for src in pub_seeds | pub_wave:
+        for imp in priv_imp.get(src, ()):
+            if imp not in already and imp not in pub_wave:
+                boundary.add(imp)
+    return pub_wave, boundary
+
+
 def build(ctx: Context) -> None:
-    """Build the changed modules and their importers: every other module's inputs match the green base."""
+    """Build the changed modules and affected importers using module-system wave early-cutoff.
+
+    Plain private imports in Lean 4.37 `module` files do not enter `transTrace`, so a downstream
+    importer of a private-import leaf can only be affected if that leaf's own `(olean, ir.sig, ir)`
+    interface actually changes relative to CI. Building wave-by-wave avoids asking Lake to resolve
+    and unpack thousands of untouched downstream import closures.
+    """
     affected = ctx.affected_modules
-    ctx.build_scope = len(affected)
+    ctx.full_affected = len(affected)
     if not affected:
+        ctx.build_scope = 0
+        ctx.build_waves = 0
         return
-    targets = ["+" + module for module in affected] if len(affected) <= MAX_TARGETS else []
-    subprocess.run(["lake", "build", "--iofail", *targets], env=ctx.env, check=True)
+    build_env = _readonly_cache_env(ctx.env)
+    use_waves = (
+        build_env.get("LEANMR_VERIFY_WAVES", "1").strip().lower() not in ("0", "false", "no", "off")
+        and len(affected) > len(ctx.modules)
+    )
+    if not use_waves:
+        ctx.build_scope = len(affected)
+        ctx.build_waves = 1
+        targets = ["+" + module for module in affected] if len(affected) <= MAX_TARGETS else []
+        subprocess.run(["lake", "build", "--iofail", *targets], env=build_env, check=True)
+        return
+
+    prop_imp, priv_imp, all_imp = ctx.current_importers
+    ci_hashes = _load_ci_dep_hashes(build_env, ctx.library)
+    already: set[str] = set()
+    waves = 0
+
+    def run_lake(modules: list[str]) -> None:
+        targets = ["+" + module for module in modules]
+        subprocess.run(["lake", "build", "--iofail", *targets], env=build_env, check=True)
+
+    # Wave 0: build only the PR's changed modules first.
+    wave0 = sorted(ctx.modules)
+    pre_ci: dict[str, tuple[tuple, tuple]] = {}
+    for mod in wave0:
+        if module_path(mod) in ctx.base_paths:
+            is_ci, pub_sig, full_sig = _trace_signatures(ctx.root, mod, ci_hashes)
+            if is_ci and pub_sig is not None and full_sig is not None:
+                pre_ci[mod] = (pub_sig, full_sig)
+    run_lake(wave0)
+    waves += 1
+    already.update(wave0)
+
+    changed_pub: set[str] = set()
+    changed_full: set[str] = set()
+    for mod in wave0:
+        if module_path(mod) not in ctx.base_paths:
+            continue  # brand-new file: no merge-base importers outside ctx.modules
+        is_ci, pub_sig, full_sig = _trace_signatures(ctx.root, mod, ci_hashes)
+        if is_ci:
+            continue
+        prev = pre_ci.get(mod)
+        if prev is None or pub_sig != prev[0]:
+            changed_pub.add(mod)
+        if prev is None or full_sig != prev[1]:
+            changed_full.add(mod)
+
+    # Downstream waves: expand public/meta/all closure + 1 plain-private boundary hop, stopping
+    # whenever boundary modules hit CI cache or keep byte-identical public interfaces.
+    while changed_pub or changed_full:
+        pub_wave, boundary = _expand_wave(changed_pub, changed_full, already, prop_imp, priv_imp, all_imp)
+        wave = sorted(pub_wave | boundary)
+        if not wave:
+            break
+        if len(already) + len(wave) > MAX_TARGETS:
+            subprocess.run(["lake", "build", "--iofail"], env=build_env, check=True)
+            waves += 1
+            ctx.build_scope = len(affected)
+            ctx.build_waves = waves
+            return
+        pre_bnd: dict[str, tuple[tuple, tuple]] = {}
+        for mod in boundary:
+            is_ci, pub_sig, full_sig = _trace_signatures(ctx.root, mod, ci_hashes)
+            if is_ci and pub_sig is not None and full_sig is not None:
+                pre_bnd[mod] = (pub_sig, full_sig)
+        run_lake(wave)
+        waves += 1
+        already.update(wave)
+        changed_pub = set()
+        changed_full = set()
+        for mod in boundary:
+            is_ci, pub_sig, full_sig = _trace_signatures(ctx.root, mod, ci_hashes)
+            if is_ci:
+                continue  # Lake restored directly from CI cache without compiling
+            prev = pre_bnd.get(mod)
+            if prev is None or pub_sig != prev[0]:
+                changed_pub.add(mod)
+            if prev is None or full_sig != prev[1]:
+                changed_full.add(mod)
+
+    ctx.build_scope = len(already)
+    ctx.build_waves = waves
 
 
 def shims(ctx: Context) -> None:
@@ -551,9 +842,14 @@ def verify(ctx: Context) -> int:
         print("leanmr-verify: internal error; rerun the official tauceti-local-checks verify", file=sys.stderr)
     sys.stderr.flush()
     verdict = "PASS" if code == 0 else f"FAIL (exit {code})"
+    scope_desc = (
+        f"{ctx.build_scope}/{ctx.full_affected} in the build scope ({ctx.build_waves} wave(s))"
+        if ctx.full_affected and ctx.build_scope != ctx.full_affected
+        else f"{ctx.build_scope} in the build scope"
+    )
     print(
         f"leanmr-verify: {verdict} in {time.monotonic() - started:.1f}s; {len(ctx.modules)} changed module(s), "
-        f"{ctx.build_scope} in the build scope; {', '.join(timings)}",
+        f"{scope_desc}; {', '.join(timings)}",
         flush=True,
     )
     return code
@@ -584,7 +880,7 @@ def main(argv: list[str]) -> int:
     try:
         print(f"scope: {selected['mode']}: {selected['reason']}", flush=True)
         os.environ.update(TAUCETI_PROJECT_ROOT=str(root), TAUCETI_TRUSTED_SCRIPTS=str(official.SCRIPTS))
-        env = dict(os.environ)
+        env = _readonly_cache_env(os.environ)
         for key in ("AXIOMS_ONLY_MODULES", "LINT_ONLY_MODULES", "LINT_CHANGED_ONLY"):
             env.pop(key, None)  # ambient CI filters must not narrow the local contract
         with tempfile.TemporaryDirectory(prefix="leanmr-verify-") as work:

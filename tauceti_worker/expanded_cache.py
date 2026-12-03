@@ -819,11 +819,13 @@ def transfer(download, private, seeded=(), *, manifest=None, private_mappings=No
 
 class PublishedOutputs:
     """CI's outputs for each input hash a manifest names, for `drop_disagreeing_traces` without
-    hydrating: an expanded pool entry's outputs, read when a trace asks, or only the archive name
-    ("l") when no round has expanded that archive."""
+    hydrating: an expanded pool entry's outputs (or this worker's private mapping unpacked from
+    CI's archive), read when a trace asks, or only the archive name ("l") when no round has
+    expanded that archive."""
 
-    def __init__(self, pool, manifest):
+    def __init__(self, pool, manifest, *, private=None):
         self.pool = pool
+        self.private = private
         self.archives = dict(entries(None, manifest))
 
     def __bool__(self):
@@ -837,6 +839,12 @@ class PublishedOutputs:
             data = read_json(self.pool / "entries" / archive[:-5] / "entry.json")["data"]
             descriptions(data)
             return data
+        if self.private is not None:
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                data = read_json(self.private / "outputs/TauCeti" / (input_hash + ".json"))["data"]
+                if isinstance(data, dict) and data.get("l") == archive:
+                    descriptions(data)
+                    return data
         return {"l": archive}
 
 
@@ -881,7 +889,15 @@ def drop_disagreeing_traces(checkout, ci_outputs, report, *, guard=None):
                 # "l" names the archive a restored module came from; a local build has none.
                 if local.get("l") is not None and local.get("l") == ci.get("l"):
                     continue  # restored from CI's own archive
-                if {k: v for k, v in local.items() if k != "l"} == {k: v for k, v in ci.items() if k != "l"}:
+                ci_without_l = {k: v for k, v in ci.items() if k != "l"}
+                if not ci_without_l:
+                    # Only the CI archive name is known (on-demand mode, unexpanded archive).
+                    # Traces unpacked directly from a CI `.ltar` by `leantar -x` have no "l" key
+                    # and no "inputs"/"log"/"synthetic" fields (stripped by `leantar -s`), whereas
+                    # local `buildAction` traces always carry "inputs", "log", and "synthetic".
+                    if not any(k in row for k in ("inputs", "log", "synthetic")):
+                        continue
+                elif {k: v for k, v in local.items() if k != "l"} == ci_without_l:
                     continue
                 found += 1
                 if not guard.unlink(trace, before):
@@ -1119,7 +1135,7 @@ def preparation(cwd, env, *, refetch=None, report=None, mode="upfront"):
                     report["mode"] = mode
                     try:
                         with measured(report, "ci_disagreeing"):
-                            drop_disagreeing_traces(cwd, PublishedOutputs(pool, manifest), report)
+                            drop_disagreeing_traces(cwd, PublishedOutputs(pool, manifest, private=private), report)
                     finally:
                         settle()
                 else:

@@ -362,6 +362,13 @@ class TestFastVerify(unittest.TestCase):
         self.assertEqual((second.returncode, drop(second.stdout)), (1, drop(official.stdout)), second.stderr)
         self.assertEqual(entries(), context)
 
+        # A new library tree recomputes ownership with the namespaces still cached, and that
+        # save must keep the Mathlib entries the official lint needs when ownership changes.
+        (tmp / "TauCeti/C.lean").chmod(0o644)
+        third = run(*scoped[:4], "library2", *scoped[5:])
+        self.assertEqual((third.returncode, drop(third.stdout)), (1, drop(official.stdout)), third.stderr)
+        self.assertEqual(entries(), context)
+
     def test_the_dot_notation_driver_runs_only_when_ownership_is_unchanged(self) -> None:
         from tauceti_tools import local_scope
         import tauceti_tools

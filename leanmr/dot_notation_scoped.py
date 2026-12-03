@@ -66,6 +66,8 @@ def main(argv: list[str]) -> int:
         sources = {path: path.read_text(errors="ignore") for path in real_rglob(library, "*.lean")}
         owned = lean_source.own_declaration_paths_parallel(sources, context)
         if context is not None:
+            # `save` keeps only the entries this run used; the Mathlib ones came from our cache.
+            context.used["namespaces"].update(context.entries["namespaces"])
             context.save()
         return sorted(map(list, owned))
 

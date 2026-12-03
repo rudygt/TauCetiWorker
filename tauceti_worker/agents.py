@@ -1398,7 +1398,7 @@ def run_agent_host(
     with caches as prefix:
         if not cache_note:
             env.pop("TAUCETI_PR_CACHE_MISS", None)  # the convention belongs to the appendix left out
-        with leanmr_session.session(cwd, env, prefix, logdir, log=log):
+        with leanmr_session.session(cwd, env, prefix, logdir, log=log) as agent_prefix:
             # Before launch, after preparation: the baseline is the build state the round inherits.
             # A resumed session continues the same round, so it stays under the same baseline and cap.
             storage = round_storage.start(cwd, env, quota_cfg)
@@ -1406,7 +1406,7 @@ def run_agent_host(
             for resumes in range(CLAUDE_AUTH_RESUMES + 1):
                 launched_with = _claude_token(profile, env, quota_cfg)
                 rc = run_agent_proc(
-                    [*(prefix or []), *launch],
+                    [*agent_prefix(), *launch],
                     env=env,
                     cwd=cwd,
                     logdir=logdir,

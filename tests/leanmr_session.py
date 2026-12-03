@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""The round's LeanMR daemon and its agent share one mount of the shared-Mathlib view.
+
+Both used to run under the view prefix, so each mounted the same overlay upper and work directory.
+The kernel calls that undefined behaviour ("upperdir is in-use as upperdir/workdir of another
+mount"), and in practice the agent's later mount broke the daemon's copy-ups: every Lake build the
+daemon ran to restore imports failed with "failed to cache artifact". Pinned here, against a real
+bwrap overlay and a stub daemon:
+
+  1. The agent runs in the daemon's mount namespace, and each sees what the other writes.
+  2. A daemon that never answers is gone before the agent mounts the view itself.
+  3. A daemon that exits mid-round hands later launches back to the view, without its session.
+"""
+
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tauceti_worker import leanmr_session
+from tauceti_worker.shared_mathlib import capability, view_command
+
+STUB_DAEMON = r"""
+import json, os, socket, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+sessions, root = Path(args[args.index("--session-dir") + 1]), Path(args[args.index("--root") + 1])
+(root / "pid").write_text(str(os.getpid()))
+(root / "target/from-daemon").write_text("daemon\n")
+if os.environ.get("STUB_SILENT") == "1":
+    time.sleep(600)
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(str(sessions / "session.sock"))
+server.listen()
+while True:
+    conn, _ = server.accept()
+    with conn:
+        op = json.loads(conn.makefile("rb").readline())["op"]
+        reply = {"ok": True, "mnt": os.readlink("/proc/self/ns/mnt"),
+                 "seen": sorted(os.listdir(root / "target"))}
+        conn.sendall(json.dumps(reply).encode() + b"\n")
+    if op == "quit":
+        sys.exit(0)
+"""
+
+
+def gone(pid, seconds=10.0):
+    deadline = time.monotonic() + seconds
+    while not leanmr_session._exited(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+class LeanMRSessionMount(unittest.TestCase):
+    def setUp(self):
+        ok, reason = capability()
+        if not ok:
+            self.skipTest(reason)
+        self.root = Path(tempfile.mkdtemp(prefix="test-leanmr-session-"))
+        self.addCleanup(self._cleanup)
+        for name in ("lower", "upper", "work", "target", "pool", "logs", "state", "src/leanmr"):
+            (self.root / name).mkdir(parents=True)
+        (self.root / "lower/base").write_text("base\n")
+        (self.root / "src/leanmr/__init__.py").write_text("")
+        (self.root / "src/leanmr/file_session.py").write_text(STUB_DAEMON)
+        self.view = view_command(
+            [(self.root / "lower", self.root / "upper", self.root / "work", self.root / "target")],
+            self.root / "pool",
+        )
+        self.env = {
+            **os.environ,
+            "TAUCETI_LEANMR": "1",
+            "LEANMR_SRC": str(self.root / "src"),
+            "TAUCETI_VERIFY_STATE": str(self.root / "state"),
+        }
+        self.logs = []
+
+    def _cleanup(self):
+        # OverlayFS leaves its work directory unreadable to the owner.
+        for path in self.root.rglob("*"):
+            if path.is_dir() and not path.is_symlink():
+                path.chmod(0o700)
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def session(self):
+        return leanmr_session.session(self.root, self.env, self.view, self.root / "logs", log=self.logs.append)
+
+    def agent(self, prefix, script):
+        return subprocess.run(
+            [*prefix, "sh", "-c", script], cwd=self.root, env=self.env, capture_output=True, text=True, timeout=30
+        )
+
+    def ask(self, op):
+        return leanmr_session._request(Path(self.env[leanmr_session.SESSION]), {"op": op}, 5.0)
+
+    def test_the_agent_joins_the_daemons_mount_instead_of_mounting_the_view_again(self):
+        with self.session() as agent_prefix:
+            run = self.agent(
+                agent_prefix(),
+                "readlink /proc/self/ns/mnt; cat target/base target/from-daemon; echo agent > target/from-agent",
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            mnt, *seen = run.stdout.split()
+            daemon = self.ask("ping")
+            self.assertEqual(mnt, daemon["mnt"])
+            self.assertEqual(seen, ["base", "daemon"])
+            self.assertIn("from-agent", daemon["seen"])
+            pid = int((self.root / "pid").read_text())
+        self.assertEqual(sorted(os.listdir(self.root / "upper")), ["from-agent", "from-daemon"])
+        self.assertEqual(os.listdir(self.root / "target"), [])
+        self.assertTrue(gone(pid))
+        self.assertNotIn(leanmr_session.SESSION, self.env)
+
+    def test_a_daemon_that_never_answers_is_gone_before_the_agent_mounts_the_view(self):
+        self.env["STUB_SILENT"] = "1"
+        with patch.object(leanmr_session, "READY_SECONDS", 2.0), self.session() as agent_prefix:
+            self.assertEqual(agent_prefix(), self.view)
+            self.assertTrue(gone(int((self.root / "pid").read_text()), seconds=0.0))
+            self.assertNotIn(leanmr_session.SESSION, self.env)
+        self.assertTrue(any("did not start" in line for line in self.logs))
+
+    def test_a_daemon_that_exits_hands_later_launches_back_to_the_view(self):
+        with self.session() as agent_prefix:
+            self.assertNotEqual(agent_prefix(), self.view)
+            self.ask("quit")
+            pid = int((self.root / "pid").read_text())
+            self.assertTrue(gone(pid))
+            self.assertEqual(agent_prefix(), self.view)
+            self.assertNotIn(leanmr_session.SESSION, self.env)
+            run = self.agent(agent_prefix(), "cat target/from-daemon")
+            self.assertEqual((run.returncode, run.stdout), (0, "daemon\n"), run.stderr)
+        self.assertTrue(any("session exited" in line for line in self.logs))
+
+
+if __name__ == "__main__":
+    unittest.main()

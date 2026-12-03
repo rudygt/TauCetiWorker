@@ -2,9 +2,10 @@
 
 One LeanMR session daemon per round (`leanmr.file_session serve`), started inside the shared-Mathlib
 view, keeps a warm Lean process per import header with a checkpoint after every command of each
-file it has checked. `leanmr-check` then elaborates a file only from its first edited command, or
-only the edited proof when its statement is unchanged; `leanmr-goals` and `leanmr-try` show the goals
-at a tactic line and run a replacement tactic there without editing the file.
+file it has checked. The agent runs in the daemon's mount namespace rather than a second mount of
+the view. `leanmr-check` then elaborates a file only from its first edited command, or only the
+edited proof when its statement is unchanged; `leanmr-goals` and `leanmr-try` show the goals at a
+tactic line and run a replacement tactic there without editing the file.
 """
 
 from __future__ import annotations
@@ -65,15 +66,69 @@ def _request(sessions: Path, req: dict, timeout: float) -> dict:
         return json.loads(s.makefile("rb").readline() or b"{}")
 
 
+def _namespace_pid(pid: int) -> int | None:
+    """The first process under ``pid`` in another mount namespace (the view's sandbox), if any."""
+    mine = os.readlink("/proc/self/ns/mnt")
+    todo = [pid]
+    while todo:
+        current = todo.pop(0)
+        with contextlib.suppress(OSError, ValueError):
+            if os.readlink(f"/proc/{current}/ns/mnt") != mine:
+                return current
+            for task in os.listdir(f"/proc/{current}/task"):
+                todo += map(int, Path(f"/proc/{current}/task/{task}/children").read_text().split())
+    return None
+
+
+def _exited(pid: int) -> bool:
+    """Has ``pid`` exited? A zombie has already left its namespaces."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].startswith("Z")
+    except (OSError, IndexError):
+        return True
+
+
+def _stop(proc: subprocess.Popen, sessions: Path) -> None:
+    inside = _namespace_pid(proc.pid) if proc.poll() is None else None
+    if proc.poll() is None:
+        asked = False
+        with contextlib.suppress(OSError, ValueError):
+            _request(sessions, {"op": "quit"}, 5.0)
+            asked = True
+        # A daemon that never received the request gets no grace period.
+        for sig in ((None,) if asked else ()) + (signal.SIGTERM, signal.SIGKILL):
+            if sig is not None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, sig)
+            try:
+                proc.wait(timeout=STOP_SECONDS)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    # The daemon's Lean processes share its process group; none may outlive it, or keep its mount.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    # The agent may mount the view next, so the daemon's mount must be gone first.
+    deadline = time.monotonic() + STOP_SECONDS
+    while inside and not _exited(inside) and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+
 @contextlib.contextmanager
 def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
-    """Own the round's LeanMR session for the agent's lifetime; yields its directory or None.
+    """Own the round's LeanMR session for the agent's lifetime; yields ``agent_prefix()``, the
+    prefix each agent launch runs under.
 
-    The daemon runs under the view prefix so its Lean processes see the shared Mathlib build, and it
-    is stopped before the caller's round-end relink, which needs a quiescent checkout."""
+    The daemon runs under the view prefix so its Lean processes see the shared Mathlib build. The
+    agent then joins the daemon's mount namespace instead of mounting the view a second time: two
+    live mounts of one overlay upper are undefined behaviour, and the agent's mount broke the
+    daemon's copy-ups, so every Lake build the daemon ran to restore imports failed. While no daemon
+    lives, the agent mounts the view itself. The daemon is stopped before the caller's round-end
+    relink, which needs a quiescent checkout."""
+    view = list(prefix or [])
     src = leanmr_src(env)
-    if not (enabled(env) and prefix and (src / "leanmr" / "file_session.py").is_file()):
-        yield None
+    if not (enabled(env) and view and (src / "leanmr" / "file_session.py").is_file()):
+        yield lambda: view
         return
     sessions = _fresh_session_dir(Path(env["TAUCETI_VERIFY_STATE"]))
     daemon_log = logdir / "leanmr-session.log"
@@ -81,7 +136,7 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
              "--session-dir", str(sessions), "--root", str(cwd), "--idle", "0"]
     with daemon_log.open("wb") as output:
         proc = subprocess.Popen(
-            [*prefix, *serve],
+            [*view, *serve],
             cwd=cwd,
             env={**env, "PYTHONPATH": str(src)},
             stdin=subprocess.DEVNULL,
@@ -90,6 +145,12 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
             pass_fds=lease_fds(env),
             start_new_session=True,
         )
+
+    def leave():
+        for key in (SESSION, ROOT):
+            env.pop(key, None)
+        _stop(proc, sessions)
+
     try:
         deadline = time.monotonic() + READY_SECONDS
         ready = False
@@ -98,29 +159,29 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
                 ready = _request(sessions, {"op": "ping"}, 2.0).get("ok") is True
             if not ready:
                 time.sleep(0.1)
-        if not ready:
-            log(f"leanmr: LeanMR session did not start; agents fall back to lake build (see {daemon_log})")
-            yield None
+        namespace = None
+        if ready and (inside := _namespace_pid(proc.pid)):
+            with contextlib.suppress(OSError):
+                namespace = os.readlink(f"/proc/{inside}/ns/mnt")
+        if not namespace:
+            reason = "has no mount namespace the agent can join" if ready else "did not start"
+            log(f"leanmr: LeanMR session {reason}; agents fall back to lake build (see {daemon_log})")
+            leave()
+            yield lambda: view
             return
+        joined = ["nsenter", "-t", str(inside), "-U", "-m", "--preserve-credentials", "--", "env", "-C", str(cwd)]
+
+        def agent_prefix():
+            with contextlib.suppress(OSError):
+                if proc.poll() is None and os.readlink(f"/proc/{inside}/ns/mnt") == namespace:
+                    return joined
+            log(f"leanmr: LeanMR session exited; the agent mounts the view itself (see {daemon_log})")
+            leave()
+            return view
+
         env.update({SESSION: str(sessions), ROOT: str(cwd)})
-        log(f"leanmr: LeanMR session ready ({sessions})")
-        yield sessions
+        log(f"leanmr: LeanMR session ready ({sessions}); the agent joins its mount namespace")
+        yield agent_prefix
     finally:
-        for key in (SESSION, ROOT):
-            env.pop(key, None)
-        if proc.poll() is None:
-            with contextlib.suppress(OSError, ValueError):
-                _request(sessions, {"op": "quit"}, 5.0)
-            for sig in (None, signal.SIGTERM, signal.SIGKILL):
-                if sig is not None:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(proc.pid, sig)
-                try:
-                    proc.wait(timeout=STOP_SECONDS)
-                    break
-                except subprocess.TimeoutExpired:
-                    continue
-        # The daemon's Lean processes share its process group; none may outlive the round.
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(proc.pid, signal.SIGKILL)
+        leave()
         shutil.rmtree(sessions, ignore_errors=True)

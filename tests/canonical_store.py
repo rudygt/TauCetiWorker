@@ -243,8 +243,11 @@ class Canonical(unittest.TestCase):
         self.assertEqual((third["in_place"], third["in_place_cached"]), (outputs, outputs))
         self.assertIn("walk", third["phases"])
         line = canonical._phases(
-            {"phases": {"walk": 1.94, "in_place_check": 0.42, "sha256": 12.3, "setup": 0.01},
-             "in_place_cached": 91909, "sha256_bytes": 3 << 29}
+            {
+                "phases": {"walk": 1.94, "in_place_check": 0.42, "sha256": 12.3, "setup": 0.01},
+                "in_place_cached": 91909,
+                "sha256_bytes": 3 << 29,
+            }
         )
         self.assertEqual(line, " [walk 1.9s, in-place 0.4s (91909 cached), sha256 12.3s/1.50 GiB]")
 

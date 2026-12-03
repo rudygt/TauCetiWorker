@@ -28,8 +28,10 @@ CHANGED_MODULES = (
     "TauCeti.RingTheory.Idempotents.DirectLimit",
     "TauCeti.RingTheory.TensorProduct.Quotient",
 )
-OWNED_PROBE = ("\nnamespace TauCeti\n\n/-- A probe type owned by Tau Ceti. -/\nstructure LeanmrParityOwned : Type where\n"
-               "  /-- The probe's value. -/\n  value : Nat\n\nend TauCeti\n")
+OWNED_PROBE = (
+    "\nnamespace TauCeti\n\n/-- A probe type owned by Tau Ceti. -/\nstructure LeanmrParityOwned : Type where\n"
+    "  /-- The probe's value. -/\n  value : Nat\n\nend TauCeti\n"
+)
 DOT_PROBE = "\nnamespace TauCeti\n\ntheorem Nat.leanmrParityProbe (n : Nat) : n = n := rfl\n\nend TauCeti\n"
 COPYRIGHT = """/-
 Copyright (c) 2026 The Tau Ceti contributors. All rights reserved.
@@ -51,26 +53,38 @@ def phase(name):
 
 
 CASES = {
-    "a-forbidden-import": Case({DIRECT_LIMIT: (HEADER_TAIL, HEADER_TAIL + "public import TauCetiReview.Leanmr.Parity\n")},
-                               phase("sources")),
-    "b-missing-import": Case({DIRECT_LIMIT: (HEADER_TAIL, HEADER_TAIL + "public import TauCeti.LeanmrParity.Missing\n")},
-                             phase("sources")),
-    "c-broken-proof": Case({DIRECT_LIMIT: (None, "\ntheorem leanmr_parity_broken : (1 : Nat) = 2 := rfl\n")},
-                           ("lake", "build", "--iofail")),
-    "d-importer-breaks": Case({QUOTIENT: ("(p : MvPolynomial σ R) :\n    (quotientTensorQuotientEquivSum I J).symm "
-                                          "(Ideal.Quotient.mk _ (rename Sum.inl p))",
-                                          "(p : MvPolynomial σ R) (_h : I = I) :\n    (quotientTensorQuotientEquivSum I J).symm "
-                                          "(Ideal.Quotient.mk _ (rename Sum.inl p))")},
-                              ("lake", "build", "--iofail")),
+    "a-forbidden-import": Case(
+        {DIRECT_LIMIT: (HEADER_TAIL, HEADER_TAIL + "public import TauCetiReview.Leanmr.Parity\n")}, phase("sources")
+    ),
+    "b-missing-import": Case(
+        {DIRECT_LIMIT: (HEADER_TAIL, HEADER_TAIL + "public import TauCeti.LeanmrParity.Missing\n")}, phase("sources")
+    ),
+    "c-broken-proof": Case(
+        {DIRECT_LIMIT: (None, "\ntheorem leanmr_parity_broken : (1 : Nat) = 2 := rfl\n")}, ("lake", "build", "--iofail")
+    ),
+    "d-importer-breaks": Case(
+        {
+            QUOTIENT: (
+                "(p : MvPolynomial σ R) :\n    (quotientTensorQuotientEquivSum I J).symm "
+                "(Ideal.Quotient.mk _ (rename Sum.inl p))",
+                "(p : MvPolynomial σ R) (_h : I = I) :\n    (quotientTensorQuotientEquivSum I J).symm "
+                "(Ideal.Quotient.mk _ (rename Sum.inl p))",
+            )
+        },
+        ("lake", "build", "--iofail"),
+    ),
     "e-no-module-keyword": Case({DESCENT: ("-/\nmodule\n", "-/\n")}, phase("sources")),
-    "f-long-new-file": Case({LONG_FILE: COPYRIGHT + "module\n\n" + "".join(f"-- filler {i}\n" for i in range(1300))},
-                            phase("sources")),
+    "f-long-new-file": Case(
+        {LONG_FILE: COPYRIGHT + "module\n\n" + "".join(f"-- filler {i}\n" for i in range(1300))}, phase("sources")
+    ),
     "g-dot-notation": Case({DIRECT_LIMIT: (None, DOT_PROBE)}, phase("dot-notation")),
     "g2-ownership-change": Case({DIRECT_LIMIT: (None, OWNED_PROBE)}, phase("dot-notation")),
     "g-full-verify": Case({DIRECT_LIMIT: (None, DOT_PROBE)}, phase("verify")),
-    "e2-module-system-phase": Case({UNBUILT: "module\n"}, phase("module-system"),
-                                   ("lake", "env", "lean", "--run", str(WORKTREE / "leanmr/ModuleSystemScoped.lean"),
-                                    MODULES)),
+    "e2-module-system-phase": Case(
+        {UNBUILT: "module\n"},
+        phase("module-system"),
+        ("lake", "env", "lean", "--run", str(WORKTREE / "leanmr/ModuleSystemScoped.lean"), MODULES),
+    ),
     "h-source-option": Case({DIRECT_LIMIT: (None, "\nset_option linter.all false\n")}, phase("sources")),
 }
 # Lake's per-job success lines and the dot-notation parse-cache tally depend on what earlier runs left
@@ -89,7 +103,9 @@ def run(command, log):
     """Run `command`, writing its merged output to `log` with each line's arrival time since the start."""
     began = time.monotonic()
     lines = []
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace") as proc:
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
+    ) as proc:
         for line in proc.stdout:
             lines.append((time.monotonic() - began, line))
     log.write_text("".join(f"{at:8.1f} {line}" for at, line in lines))
@@ -97,9 +113,14 @@ def run(command, log):
 
 
 def clean():
-    status = subprocess.run(["git", "status", "--short", "--untracked-files=all"], capture_output=True, text=True).stdout
-    ignored = subprocess.run(["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", "TauCeti"],
-                             capture_output=True, text=True).stdout
+    status = subprocess.run(
+        ["git", "status", "--short", "--untracked-files=all"], capture_output=True, text=True
+    ).stdout
+    ignored = subprocess.run(
+        ["git", "ls-files", "--others", "--ignored", "--exclude-standard", "--", "TauCeti"],
+        capture_output=True,
+        text=True,
+    ).stdout
     head = subprocess.run(["git", "rev-parse", "--short=10", "HEAD"], capture_output=True, text=True).stdout.strip()
     return status + ignored, head
 
@@ -156,11 +177,17 @@ def main():
             restore(saved)
         dirty, head = clean()
         fast_lines = {normalize(line) for line in fast[2].splitlines()}
-        missing = [line for line in map(normalize, official[2].splitlines())
-                   if line and not NOISE.match(line) and line not in fast_lines]
-        print(f"{name}: fast exit {fast[0]} in {fast[1]:.1f}s; official exit {official[0]} in {official[1]:.1f}s; "
-              f"official lines missing from fast: {len(missing)}; "
-              f"restored: {not dirty and head == '606f730f37'}", flush=True)
+        missing = [
+            line
+            for line in map(normalize, official[2].splitlines())
+            if line and not NOISE.match(line) and line not in fast_lines
+        ]
+        print(
+            f"{name}: fast exit {fast[0]} in {fast[1]:.1f}s; official exit {official[0]} in {official[1]:.1f}s; "
+            f"official lines missing from fast: {len(missing)}; "
+            f"restored: {not dirty and head == '606f730f37'}",
+            flush=True,
+        )
         for line in missing:
             print(f"    missing: {line}")
         assert not dirty, f"checkout not restored after {name}:\n{dirty}"

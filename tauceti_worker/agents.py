@@ -1485,7 +1485,9 @@ def run_agent_host(
             from .shared_mathlib import record_result
 
             record_result(env, rc)
-        leanmr_harvest.harvest_round(cwd, env, logdir, label=f"{env.get('TAUCETI_WORKER_ID', 'local')}@{time.strftime('%Y%m%dT%H%M%S')}", log=log)
+        leanmr_harvest.harvest_round(
+            cwd, env, logdir, label=f"{env.get('TAUCETI_WORKER_ID', 'local')}@{time.strftime('%Y%m%dT%H%M%S')}", log=log
+        )
         # H2: the agent's process group has been reaped, so no Lake can be writing the checkout.
         # Exit 70 is the guardian's "child lifetime cleanup incomplete": no quiescent boundary.
         if host_caches and rc == 70:

@@ -706,7 +706,9 @@ def expand(
                     )
                 if lean_prefix is None:
                     lean_prefix = Path(
-                        subprocess.check_output(["lean", "--print-prefix"], cwd=cwd, env=env, text=True, timeout=10).strip()
+                        subprocess.check_output(
+                            ["lean", "--print-prefix"], cwd=cwd, env=env, text=True, timeout=10
+                        ).strip()
                     )
                 subprocess.run(
                     [str(lean_prefix / "bin/leantar"), "--jobs", leantar_jobs, "-x", "-j", "-"],

@@ -30,12 +30,28 @@ def diagnostics(text: str, breaks: bool) -> list[dict]:
         for name in ("Nat.mul_one", "Nat.zero_add"):
             if name in line and "simp only" in line:
                 c = line.index(name)
-                diags.append(dict(line=n, col=c, end_line=n, end_col=c + len(name), severity="error",
-                                  message=f"This simp argument is unused:\n  {name}\n\nHint: Omit it."))
+                diags.append(
+                    dict(
+                        line=n,
+                        col=c,
+                        end_line=n,
+                        end_col=c + len(name),
+                        severity="error",
+                        message=f"This simp argument is unused:\n  {name}\n\nHint: Omit it.",
+                    )
+                )
         if "continuous_subtype_val" in line:
             c = line.index("continuous_subtype_val")
-            diags.append(dict(line=n, col=c, end_line=n, end_col=c + 22, severity="error",
-                              message="Unknown identifier `continuous_subtype_val`"))
+            diags.append(
+                dict(
+                    line=n,
+                    col=c,
+                    end_line=n,
+                    end_col=c + 22,
+                    severity="error",
+                    message="Unknown identifier `continuous_subtype_val`",
+                )
+            )
         if breaks and "simp only [Nat.add_zero]" in line:
             diags.append(dict(line=n, col=2, end_line=n, end_col=6, severity="error", message="unsolved goals"))
     return diags
@@ -95,7 +111,9 @@ class TestLeanmrCheckWrapper(unittest.TestCase):
         db = self.tmp / "store.sqlite"
         conn = sqlite3.connect(db)
         conn.execute("CREATE TABLE catalog (decl_name TEXT, module TEXT, source_pkg TEXT, kind TEXT)")
-        conn.execute("INSERT INTO catalog VALUES ('continuous_subtypeVal', 'Mathlib.Topology.Constructions', 'mathlib', 'user')")
+        conn.execute(
+            "INSERT INTO catalog VALUES ('continuous_subtypeVal', 'Mathlib.Topology.Constructions', 'mathlib', 'user')"
+        )
         conn.commit()
         conn.close()
         self.file = self.tmp / "Fix.lean"
@@ -107,12 +125,23 @@ class TestLeanmrCheckWrapper(unittest.TestCase):
         self.file.write_text(self.original, encoding="utf-8")
 
     def run_check(self, *args, **env):
-        environ = dict(os.environ, LEANBOOST_SRC=str(LEANBOOST_SRC), LEANMR_SESSION_DIR=str(self.tmp / "sessions"),
-                       LEANMR_ROOT=str(self.tmp), LEANMR_LEMMA_DB=str(self.tmp / "store.sqlite"),
-                       PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}", LAKE_LOG=str(self.tmp / "lake.log"),
-                       **env)
-        return subprocess.run([sys.executable, ROOT / "scripts/leanmr-check", *args, str(self.file)],
-                              capture_output=True, text=True, env=environ, cwd=self.tmp)
+        environ = dict(
+            os.environ,
+            LEANBOOST_SRC=str(LEANBOOST_SRC),
+            LEANMR_SESSION_DIR=str(self.tmp / "sessions"),
+            LEANMR_ROOT=str(self.tmp),
+            LEANMR_LEMMA_DB=str(self.tmp / "store.sqlite"),
+            PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            LAKE_LOG=str(self.tmp / "lake.log"),
+            **env,
+        )
+        return subprocess.run(
+            [sys.executable, ROOT / "scripts/leanmr-check", *args, str(self.file)],
+            capture_output=True,
+            text=True,
+            env=environ,
+            cwd=self.tmp,
+        )
 
     def lake_calls(self) -> list[str]:
         log = self.tmp / "lake.log"

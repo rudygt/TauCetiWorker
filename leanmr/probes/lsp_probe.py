@@ -13,7 +13,9 @@ from pathlib import Path
 
 class Lsp:
     def __init__(self, cwd: Path):
-        self.p = subprocess.Popen(["lake", "serve"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.p = subprocess.Popen(
+            ["lake", "serve"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        )
         self.next_id = 0
         self.lock = threading.Condition()
         self.diags: dict[str, list] = {}
@@ -31,7 +33,11 @@ class Lsp:
                 if not ch:
                     return
                 header += ch
-            n = int([l for l in header.decode().split("\r\n") if l.lower().startswith("content-length")][0].split(":")[1])
+            n = int(
+                [line for line in header.decode().split("\r\n") if line.lower().startswith("content-length")][0].split(
+                    ":"
+                )[1]
+            )
             msg = json.loads(out.read(n))
             with self.lock:
                 m = msg.get("method")
@@ -101,7 +107,10 @@ def main():
     ]
     for version, (label, new) in enumerate(edits, start=2):
         t = time.monotonic()
-        lsp.send("textDocument/didChange", {"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": new}]})
+        lsp.send(
+            "textDocument/didChange",
+            {"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": new}]},
+        )
         d = lsp.wait_done(uri, version)
         errs = [x["message"].splitlines()[0][:100] for x in d if x.get("severity") == 1][:2]
         print(f"{label:28s} {time.monotonic() - t:7.2f}s diags={summarize(d)} {errs}", flush=True)

@@ -92,8 +92,11 @@ def emit(out: Path, record) -> None:
         fh.write(json.dumps(data) + "\n")
     if data.get("kind") == "check":
         errs = [f"{d['line']}: {d['message'][:90]}" for d in data["diags"] if d["severity"] == "error"]
-        print(f"{data['arm']:5s} native={data['native']!s:5s} {data['file']:55s} {data['scenario']:9s} "
-              f"{data['seconds']:8.2f}s errors={len(errs)} {errs[:2]}", flush=True)
+        print(
+            f"{data['arm']:5s} native={data['native']!s:5s} {data['file']:55s} {data['scenario']:9s} "
+            f"{data['seconds']:8.2f}s errors={len(errs)} {errs[:2]}",
+            flush=True,
+        )
 
 
 def first_line(s: str) -> str:
@@ -211,8 +214,12 @@ class Sampler:
         with self.lock:
             procs = sorted(self.procs.values(), key=lambda p: p.pid)
             return {
-                "kind": "memory", "arm": arm, "native": native, "scope": scope,
-                "max_total_rss_mib": round(self.max_total_rss_kib / 1024), "max_total_pss_mib": round(self.max_total_pss_kib / 1024),
+                "kind": "memory",
+                "arm": arm,
+                "native": native,
+                "scope": scope,
+                "max_total_rss_mib": round(self.max_total_rss_kib / 1024),
+                "max_total_pss_mib": round(self.max_total_pss_kib / 1024),
                 "procs": [asdict(p) for p in procs],
             }
 
@@ -286,7 +293,9 @@ class LakeArm:
             m = self.DIAG.match(line)
             if m and m.group(2) == rel:
                 diags.append(Diag(m.group(1), int(m.group(3)), m.group(5)))
-        tail = [l for l in proc.stdout.splitlines() if "Built" in l or "Replayed" in l or "Building" in l][-1:]
+        tail = [
+            line for line in proc.stdout.splitlines() if "Built" in line or "Replayed" in line or "Building" in line
+        ][-1:]
         return seconds, diags, {"rc": proc.returncode, "lake": tail}
 
     def run_file(self, rel: str, text: str, out: Path) -> None:
@@ -325,7 +334,9 @@ class BeamArm:
         self.sessions = tempfile.mkdtemp(prefix="race-beam-")
         self.log = open(Path(self.sessions).with_suffix(".log"), "w")
         t = time.monotonic()
-        self.proc = subprocess.Popen([*self.base(), "serve"], env=self.env, stdout=subprocess.PIPE, stderr=self.log, text=True)
+        self.proc = subprocess.Popen(
+            [*self.base(), "serve"], env=self.env, stdout=subprocess.PIPE, stderr=self.log, text=True
+        )
         for line in self.proc.stdout:
             self.log.write(line)
             if '"state":"running"' in line.replace(" ", ""):
@@ -333,18 +344,22 @@ class BeamArm:
         else:
             raise RuntimeError(f"beam serve exited before running, see {self.log.name}")
         seconds = time.monotonic() - t
-        threading.Thread(target=lambda: [self.log.write(l) for l in self.proc.stdout], daemon=True).start()
+        threading.Thread(target=lambda: [self.log.write(line) for line in self.proc.stdout], daemon=True).start()
         return seconds
 
     def sync(self, rel: str) -> tuple[float, list[Diag], dict]:
         t = time.monotonic()
-        proc = subprocess.run([*self.base(), "sync", rel, "+all-diagnostics"], env=self.env, capture_output=True, text=True)
+        proc = subprocess.run(
+            [*self.base(), "sync", rel, "+all-diagnostics"], env=self.env, capture_output=True, text=True
+        )
         seconds = time.monotonic() - t
         reply = json.loads(proc.stdout.strip().splitlines()[-1])
         if not reply.get("ok"):
             raise RuntimeError(f"beam sync failed: {proc.stdout[-500:]} {proc.stderr[-500:]}")
         # The JSON reply carries only counts; +all-diagnostics prints each diagnostic on stderr.
-        diags = [Diag(m.group(1), int(m.group(2)), m.group(3)) for m in map(self.DIAG.match, proc.stderr.splitlines()) if m]
+        diags = [
+            Diag(m.group(1), int(m.group(2)), m.group(3)) for m in map(self.DIAG.match, proc.stderr.splitlines()) if m
+        ]
         counts = reply["result"]["diagnostics"]["counts"]
         if counts["total"] != len(diags):
             raise RuntimeError(f"beam reported {counts} but printed {len(diags)} diagnostics: {proc.stderr[-800:]}")
@@ -363,7 +378,18 @@ class BeamArm:
         serve = self.start()
         try:
             seconds, diags, parts = self.sync(rel)
-            emit(out, Check(self.name, self.native, rel, "cold", serve + seconds, diags, {"serve": serve, "sync": seconds, **parts}))
+            emit(
+                out,
+                Check(
+                    self.name,
+                    self.native,
+                    rel,
+                    "cold",
+                    serve + seconds,
+                    diags,
+                    {"serve": serve, "sync": seconds, **parts},
+                ),
+            )
             for scenario in SCENARIOS[1:]:
                 if scenario != "unchanged":
                     path.write_text(scenario_text(text, scenario))
@@ -395,8 +421,15 @@ class ForkParent:
     def __init__(self, binary: Path, env: dict, header: str, log: Path):
         self.log = open(log, "w")
         t = time.monotonic()
-        self.proc = subprocess.Popen([str(binary)], env={**env, "LEANMR_HEADER": header}, stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1)
+        self.proc = subprocess.Popen(
+            [str(binary)],
+            env={**env, "LEANMR_HEADER": header},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self.log,
+            text=True,
+            bufsize=1,
+        )
         while True:
             line = self.proc.stdout.readline()
             if not line:
@@ -442,9 +475,13 @@ class ForkParent:
             env = resp.get("env", env)
         seconds = time.monotonic() - t
         rollup = _read(f"/proc/{pid}/smaps_rollup")
-        stats = {"child_pid": pid, "child_private_dirty_kib_end": _kib(rollup, "Private_Dirty"),
-                 "child_rss_kib_end": _kib(rollup, "Rss"), "child_native": NATIVE_LIB in _read(f"/proc/{pid}/maps"),
-                 "child_cpu_s": cpu_seconds(pid)}
+        stats = {
+            "child_pid": pid,
+            "child_private_dirty_kib_end": _kib(rollup, "Private_Dirty"),
+            "child_rss_kib_end": _kib(rollup, "Rss"),
+            "child_native": NATIVE_LIB in _read(f"/proc/{pid}/maps"),
+            "child_cpu_s": cpu_seconds(pid),
+        }
         os.close(in_fd)
         os.close(out_fd)
         self.command(f"WAIT {pid}")
@@ -492,7 +529,10 @@ class ForkArm:
         if "env" not in result:
             diags = [Diag("error", 0, f"REPL failure: {first_line(result.get('message', result))}")]
         else:
-            diags = [Diag(m["severity"], m["pos"]["line"] + offset, first_line(m["data"])) for m in result.get("messages", [])]
+            diags = [
+                Diag(m["severity"], m["pos"]["line"] + offset, first_line(m["data"]))
+                for m in result.get("messages", [])
+            ]
         return Check(self.name, self.native, rel, scenario, seconds, diags, stats)
 
     def start(self, rel: str) -> ForkParent:
@@ -516,14 +556,25 @@ class ForkArm:
         parents = []
         for rel in rels:
             parents.append(self.start(rel))
-            emit(out, {"kind": "parent-ready", "arm": self.name, "native": self.native, "file": rel,
-                       "seconds": parents[-1].ready_seconds, "banner": parents[-1].banner})
+            emit(
+                out,
+                {
+                    "kind": "parent-ready",
+                    "arm": self.name,
+                    "native": self.native,
+                    "file": rel,
+                    "seconds": parents[-1].ready_seconds,
+                    "banner": parents[-1].banner,
+                },
+            )
         time.sleep(2)
         return parents
 
 
 def lean_path(env: dict) -> str:
-    return subprocess.run(["lake", "env", "printenv", "LEAN_PATH"], env=env, capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(
+        ["lake", "env", "printenv", "LEAN_PATH"], env=env, capture_output=True, text=True, check=True
+    ).stdout.strip()
 
 
 def main() -> int:
@@ -533,8 +584,12 @@ def main() -> int:
     ap.add_argument("--all-open", action="store_true", help="memory with every file open at once")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--fork-dir", type=Path, help="output of build_fork_repl.sh")
-    ap.add_argument("--fork-serial", action="store_true", help="leave Elab.async unset in fork children, as the REPL does")
-    ap.add_argument("--warm-cache", action="store_true", help="only read every file the modules import into the page cache")
+    ap.add_argument(
+        "--fork-serial", action="store_true", help="leave Elab.async unset in fork children, as the REPL does"
+    )
+    ap.add_argument(
+        "--warm-cache", action="store_true", help="only read every file the modules import into the page cache"
+    )
     ap.add_argument("files", nargs="+")
     args = ap.parse_args()
 
@@ -557,7 +612,9 @@ def main() -> int:
 
     if args.warm_cache:
         for rel in args.files:
-            setup = json.loads(subprocess.run(["lake", "setup-file", rel], env=env, capture_output=True, text=True, check=True).stdout)
+            setup = json.loads(
+                subprocess.run(["lake", "setup-file", rel], env=env, capture_output=True, text=True, check=True).stdout
+            )
             paths = [f for arts in setup["importArts"].values() for group in arts for f in group]
             size = sum(len(Path(f).read_bytes()) for f in paths)
             print(f"warm {rel}: {len(paths)} files, {size >> 20} MiB", flush=True)

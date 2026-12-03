@@ -26,11 +26,12 @@ import threading
 import time
 import traceback
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
-from typing import Callable, NamedTuple
+from typing import NamedTuple
 
 from tauceti_tools.project import checkout_root
 from tauceti_tools.templates import import_shared
@@ -242,9 +243,7 @@ class Context:
             subprocess.run(["tar", "-xf", "-", "-C", str(directory)], input=archive, check=True)
         return directory
 
-    def classify_edges(
-        self, is_module: bool, edges: list[tuple[str, bool, bool, bool]]
-    ) -> list:
+    def classify_edges(self, is_module: bool, edges: list[tuple[str, bool, bool, bool]]) -> list:
         """Compact `[prop_imports, priv_imports, all_imports]` filtered to this library.
 
         Mirrors Lake's `ModuleImportInfo.addImport`:
@@ -451,9 +450,7 @@ def _load_ci_dep_hashes(env: dict, library: str) -> frozenset[str]:
     return frozenset(hashes)
 
 
-def _trace_signatures(
-    root: Path, module: str, ci_hashes: frozenset[str]
-) -> tuple[bool, tuple | None, tuple | None]:
+def _trace_signatures(root: Path, module: str, ci_hashes: frozenset[str]) -> tuple[bool, tuple | None, tuple | None]:
     """Return `(is_ci_restored, pub_sig, full_sig)` from a module's checkout `.trace` file.
 
     `pub_sig` covers `(olean, ir.sig, ir)` — everything observed by plain, `public`, and `meta`
@@ -538,10 +535,9 @@ def build(ctx: Context) -> None:
         ctx.build_waves = 0
         return
     build_env = _readonly_cache_env(ctx.env)
-    use_waves = (
-        build_env.get("LEANMR_VERIFY_WAVES", "1").strip().lower() not in ("0", "false", "no", "off")
-        and len(affected) > len(ctx.modules)
-    )
+    use_waves = build_env.get("LEANMR_VERIFY_WAVES", "1").strip().lower() not in ("0", "false", "no", "off") and len(
+        affected
+    ) > len(ctx.modules)
     if not use_waves:
         ctx.build_scope = len(affected)
         ctx.build_waves = 1
@@ -735,12 +731,21 @@ def _dot_notation_command(ctx: Context) -> tuple[list[str], tempfile.TemporaryDi
     if base_owned <= now_owned:
         args = [*common, "--only-modules", ctx.modules_file, "--base-source-root", library]
         try:
-            keys = ctx.git("rev-parse", f"{ctx.merge_base}:lake-manifest.json", f"{ctx.merge_base}:{ctx.library}").split()
+            keys = ctx.git(
+                "rev-parse", f"{ctx.merge_base}:lake-manifest.json", f"{ctx.merge_base}:{ctx.library}"
+            ).split()
         except subprocess.CalledProcessError:
             return [*map(str, official), *map(str, args)], None
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "leanmr" / "dot-notation"
         added = json.dumps(sorted(map(list, now_owned - base_owned)))
-        scoped = [sys.executable, HERE / "dot_notation_scoped.py", ctx.official.SCRIPTS, cache, *(k.decode() for k in keys), added]
+        scoped = [
+            sys.executable,
+            HERE / "dot_notation_scoped.py",
+            ctx.official.SCRIPTS,
+            cache,
+            *(k.decode() for k in keys),
+            added,
+        ]
         return [*map(str, scoped), "--", *map(str, args)], None
     if ctx.selected["mode"] != "scoped":
         return [*map(str, official), *map(str, common)], None
@@ -791,7 +796,9 @@ def environment(ctx: Context) -> None:
 
 
 def _environment_captured(ctx: Context, procs: list[subprocess.Popen], lock: threading.Lock) -> tuple[bytes, bytes]:
-    return _run_captured(ctx, "local_lint.py", "--modules", ctx.modules_file, env=lint_env(ctx), procs=procs, procs_lock=lock)
+    return _run_captured(
+        ctx, "local_lint.py", "--modules", ctx.modules_file, env=lint_env(ctx), procs=procs, procs_lock=lock
+    )
 
 
 PHASES = (
@@ -954,7 +961,8 @@ def require_space_for_full_build(root: Path, library: str, env: dict) -> None:
     built = root / ".lake/build/lib/lean"
     sources = [*(root / library).rglob("*.lean"), root / (library + ".lean")]
     missing = sum(
-        1 for source in sources
+        1
+        for source in sources
         if source.is_file() and not (built / source.relative_to(root)).with_suffix(".olean").exists()
     )
     need = missing * UNPACKED_MODULE_BYTES + FULL_BUILD_RESERVE_BYTES
@@ -982,7 +990,9 @@ def main(argv: list[str]) -> int:
         official = import_shared("local_checks.py", "tauceti_local_checks")
         root = Path(os.environ.get("TAUCETI_PROJECT_ROOT") or checkout_root()).resolve()
         os.chdir(root)
-        selected = allow_deletions(official, root, official.scope(root, args.base or official.local_main(root), args.policy))
+        selected = allow_deletions(
+            official, root, official.scope(root, args.base or official.local_main(root), args.policy)
+        )
     except Exception:
         selected = {"mode": "unknown"}  # the official check reports the problem with its own exit code
     if selected["mode"] != "scoped":
@@ -1006,6 +1016,7 @@ def main(argv: list[str]) -> int:
             return verify(Context(root, args.policy, selected, official, env, Path(work)))
     finally:
         shutil.rmtree(official.SCRIPTS, ignore_errors=True)
+
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(line_buffering=True)

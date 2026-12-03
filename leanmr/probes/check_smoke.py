@@ -51,9 +51,17 @@ def main() -> int:
         (f"goals at line {args.line}", broken, script("leanmr-goals", args.file, str(args.line)), 0),
         (f"try `{tactic}` at line {args.line}", broken, script("leanmr-try", args.file, str(args.line), tactic), 0),
         ("check restored", original, script("leanmr-check", args.file), 0),
-        ("lookup a Mathlib theorem by statement", original,
-         script("leanmr-lookup", "--file", args.file,
-                "{α : Type*} [DecidableEq α] (s t : Finset α) : (s ∪ t).card + (s ∩ t).card = s.card + t.card"), 0),
+        (
+            "lookup a Mathlib theorem by statement",
+            original,
+            script(
+                "leanmr-lookup",
+                "--file",
+                args.file,
+                "{α : Type*} [DecidableEq α] (s t : Finset α) : (s ∪ t).card + (s ∩ t).card = s.card + t.card",
+            ),
+            0,
+        ),
     ]
     results, expected, sessions_started = [], [], []
     with shared_mathlib.view(checkout, env, logdir, agents._cache_fetch) as prefix:
@@ -69,11 +77,18 @@ def main() -> int:
                         time.sleep(1.0)  # an agent reads each result before its next call
                         started = time.monotonic()
                         proc = subprocess.run(
-                            [*agent_prefix(), *command], cwd=checkout, env=env, capture_output=True, text=True,
+                            [*agent_prefix(), *command],
+                            cwd=checkout,
+                            env=env,
+                            capture_output=True,
+                            text=True,
                             pass_fds=shared_mathlib.lease_fds(env),
                         )
                         elapsed = time.monotonic() - started
-                        print(f"== {label}: exit {proc.returncode} in {elapsed:.2f}s\n{proc.stdout}{proc.stderr}", flush=True)
+                        print(
+                            f"== {label}: exit {proc.returncode} in {elapsed:.2f}s\n{proc.stdout}{proc.stderr}",
+                            flush=True,
+                        )
                         results.append(proc.returncode)
                         expected.append(want)
                 finally:

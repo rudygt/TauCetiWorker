@@ -15,7 +15,9 @@ from tauceti_worker.paths import HERE, user_data_root
 
 # The shared-Mathlib build key hashes $LEAN, so a fork at another path would publish its own
 # full Mathlib entry. Reuse the installed worker's wrapper path to share its entry.
-INSTALLED_LEAN = Path.home() / ".local/share/uv/tools/tauceti/lib/python3.14/site-packages/tauceti_worker/scripts/tauceti-lean"
+INSTALLED_LEAN = (
+    Path.home() / ".local/share/uv/tools/tauceti/lib/python3.14/site-packages/tauceti_worker/scripts/tauceti-lean"
+)
 
 
 def agent_env(worker: str) -> dict:
@@ -59,8 +61,12 @@ def main() -> int:
         print(f"[inview] view ready in {time.monotonic() - t0:.1f}s", file=sys.stderr, flush=True)
         t0 = time.monotonic()
         proc = subprocess.Popen(
-            [*prefix, *cmd], cwd=checkout, env=env, pass_fds=shared_mathlib.lease_fds(env),
-            stdout=subprocess.PIPE if args.timestamps else None, stderr=subprocess.STDOUT if args.timestamps else None,
+            [*prefix, *cmd],
+            cwd=checkout,
+            env=env,
+            pass_fds=shared_mathlib.lease_fds(env),
+            stdout=subprocess.PIPE if args.timestamps else None,
+            stderr=subprocess.STDOUT if args.timestamps else None,
             text=True,
         )
         if args.timestamps:

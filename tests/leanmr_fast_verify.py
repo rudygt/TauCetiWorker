@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests for fast_verify's read-only cache env, typed header edges, and wave early-cutoff."""
 
-import _isolated_state  # noqa: F401
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import json
 import os
 import shutil
@@ -85,7 +87,8 @@ class TestFastVerify(unittest.TestCase):
         rev_dir.mkdir(parents=True)
         ci_hashes = {"A": "1" * 16, "B": "2" * 16, "C": "3" * 16, "D": "4" * 16, "E": "5" * 16}
         (rev_dir / "deadbeef.jsonl").write_text(
-            '"2026-03-17"\n' + "".join(json.dumps([h, f"{i:016x}.ltar"]) + "\n" for i, h in enumerate(ci_hashes.values()))
+            '"2026-03-17"\n'
+            + "".join(json.dumps([h, f"{i:016x}.ltar"]) + "\n" for i, h in enumerate(ci_hashes.values()))
         )
 
         # Graph:
@@ -176,7 +179,10 @@ class TestFastVerify(unittest.TestCase):
     def _git_project(self) -> Path:
         tmp = Path(tempfile.mkdtemp(prefix="test-fv-deleted-"))
         self.addCleanup(shutil.rmtree, tmp, True)
-        git = lambda *a: subprocess.run(["git", "-C", str(tmp), *a], check=True, capture_output=True)
+
+        def git(*a):
+            return subprocess.run(["git", "-C", str(tmp), *a], check=True, capture_output=True)
+
         git("init", "-q", "-b", "main")
         git("config", "user.email", "test@example.invalid")
         git("config", "user.name", "test")
@@ -259,7 +265,9 @@ class TestFastVerify(unittest.TestCase):
         (scripts / "ImportHeaders.lean").write_text("\ndef main : IO Unit := do\n  pure ()\n")
         audited: list[str] = []
         ctx.official.SCRIPTS = scripts
-        ctx.official.run = lambda *args, env=None: audited.extend(Path(env["LEANMR_CHANGED_SOURCES"]).read_text().split())
+        ctx.official.run = lambda *args, env=None: audited.extend(
+            Path(env["LEANMR_CHANGED_SOURCES"]).read_text().split()
+        )
         fast_verify.check_imports(ctx)
         self.assertEqual(
             [Path(path).relative_to(tmp).as_posix() for path in audited],
@@ -308,7 +316,10 @@ class TestFastVerify(unittest.TestCase):
         (built / "A.olean").write_bytes(b"")
         per = fast_verify.UNPACKED_MODULE_BYTES
         need = 4 * per + fast_verify.FULL_BUILD_RESERVE_BYTES  # B, C, D and the root module
-        usage = lambda free: patch.object(fast_verify.shutil, "disk_usage", return_value=SimpleNamespace(free=free))
+
+        def usage(free):
+            return patch.object(fast_verify.shutil, "disk_usage", return_value=SimpleNamespace(free=free))
+
         with usage(need - 1):
             with self.assertRaisesRegex(OSError, "unpack 4 modules"):
                 fast_verify.require_space_for_full_build(tmp, "TauCeti", {})
@@ -339,9 +350,15 @@ class TestFastVerify(unittest.TestCase):
             *("--context-cache", tmp / "context.json", "--only-modules", tmp / "mods.txt"),
             *("--base-source-root", tmp / "TauCeti"),
         ]
-        run = lambda *cmd: subprocess.run([sys.executable, *map(str, cmd)], capture_output=True, text=True)
+
+        def run(*cmd):
+            return subprocess.run([sys.executable, *map(str, cmd)], capture_output=True, text=True)
+
         official = run(SCRIPTS / "lint-dot-notation.py", *args)
-        entries = lambda: json.loads((tmp / "context.json").read_text())["entries"]
+
+        def entries():
+            return json.loads((tmp / "context.json").read_text())["entries"]
+
         context = entries()  # the official lint's parsing context: every source's entry
         driver = ROOT / "leanmr/dot_notation_scoped.py"
         scoped = [driver, SCRIPTS, tmp / "cache", "manifest", "library", "--", *args]
@@ -349,7 +366,10 @@ class TestFastVerify(unittest.TestCase):
         self.assertEqual(official.returncode, 1, official.stderr)
         self.assertIn("TauCeti.Foo.bar", official.stdout)
         self.assertNotIn("TauCeti.Bar.baz", official.stdout)
-        drop = lambda out: [line for line in out.splitlines() if "parsed context" not in line]
+
+        def drop(out):
+            return [line for line in out.splitlines() if "parsed context" not in line]
+
         self.assertEqual((first.returncode, drop(first.stdout)), (1, drop(official.stdout)), first.stderr)
 
         # Warm: neither Mathlib nor an unchanged source is read again, and the official lint's
@@ -392,15 +412,28 @@ class TestFastVerify(unittest.TestCase):
             *("--baseline", tmp / "baseline.txt", "--mathlib-root", tmp / "Mathlib", "--source-root", tmp / "TauCeti"),
             *("--context-cache", tmp / "context.json", "--only-modules", tmp / "mods.txt"),
         ]
-        run = lambda *cmd: subprocess.run([sys.executable, *map(str, cmd)], capture_output=True, text=True)
+
+        def run(*cmd):
+            return subprocess.run([sys.executable, *map(str, cmd)], capture_output=True, text=True)
+
         driver = ROOT / "leanmr/dot_notation_scoped.py"
 
         def both(a_text: str, added: list[list[str]]):
             (tmp / "TauCeti/A.lean").write_text(a_text)
             full = run(SCRIPTS / "lint-dot-notation.py", *common, "--base-source-root", tmp / "base/TauCeti")
             self.assertIn("alters which namespaces Tau Ceti owns; checking every file", full.stdout)
-            scoped = run(driver, SCRIPTS, tmp / "cache", "manifest", "base", json.dumps(added), "--",
-                         *common, "--base-source-root", tmp / "TauCeti")
+            scoped = run(
+                driver,
+                SCRIPTS,
+                tmp / "cache",
+                "manifest",
+                "base",
+                json.dumps(added),
+                "--",
+                *common,
+                "--base-source-root",
+                tmp / "TauCeti",
+            )
             self.assertIn("added ownership only removes findings elsewhere", scoped.stdout, scoped.stderr)
             return full, scoped
 
@@ -415,26 +448,40 @@ class TestFastVerify(unittest.TestCase):
         self.assertEqual(list((tmp / "cache").glob("ownership-*.json")), [])
 
         # The change's own type takes the finding away, here and in D.
-        a_owns_foo = ("module\nnamespace TauCeti\nstructure Foo : Type where\n"
-                      "theorem Foo.bar (x : Foo) : True := trivial\nend TauCeti\n")
+        a_owns_foo = (
+            "module\nnamespace TauCeti\nstructure Foo : Type where\n"
+            "theorem Foo.bar (x : Foo) : True := trivial\nend TauCeti\n"
+        )
         full, scoped = both(a_owns_foo, [["TauCeti", "Foo"]])
         self.assertEqual((full.returncode, scoped.returncode), (0, 0), (full.stdout, scoped.stdout))
         self.assertIn("1 ratchetable", full.stdout)  # D's entry went: a full run's business, not a failure
 
         # With the merge base's ownership cached, the unchanged D is not read at all.
         (tmp / "TauCeti/A.lean").write_text("module\n")
-        warm = run(driver, SCRIPTS, tmp / "cache", "manifest", "base", "--", *common, "--base-source-root", tmp / "TauCeti")
+        warm = run(
+            driver, SCRIPTS, tmp / "cache", "manifest", "base", "--", *common, "--base-source-root", tmp / "TauCeti"
+        )
         self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
         (tmp / "TauCeti/D.lean").chmod(0)
         self.addCleanup((tmp / "TauCeti/D.lean").chmod, 0o644)
         (tmp / "TauCeti/A.lean").write_text(a_owns_foo)
-        scoped = run(driver, SCRIPTS, tmp / "cache", "manifest", "base", json.dumps([["TauCeti", "Foo"]]), "--",
-                     *common, "--base-source-root", tmp / "TauCeti")
+        scoped = run(
+            driver,
+            SCRIPTS,
+            tmp / "cache",
+            "manifest",
+            "base",
+            json.dumps([["TauCeti", "Foo"]]),
+            "--",
+            *common,
+            "--base-source-root",
+            tmp / "TauCeti",
+        )
         self.assertEqual(scoped.returncode, 0, scoped.stdout + scoped.stderr)
 
     def test_the_dot_notation_driver_runs_unless_the_change_takes_ownership_away(self) -> None:
-        from tauceti_tools import local_scope
         import tauceti_tools
+        from tauceti_tools import local_scope
 
         SCRIPTS = Path(tauceti_tools.__file__).parent / "assets/scripts"
 
@@ -442,7 +489,9 @@ class TestFastVerify(unittest.TestCase):
         (root / "lake-manifest.json").write_text("{}\n")
         subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(root), "commit", "-qm", "manifest"], check=True)
-        head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True
+        ).stdout.strip()
 
         def command(text):
             (root / "TauCeti/B.lean").write_text(text)
@@ -450,7 +499,12 @@ class TestFastVerify(unittest.TestCase):
             ctx = fast_verify.Context(
                 root=root,
                 policy="ordinary",
-                selected={"mode": "scoped", "modules": ["TauCeti.B"], "changed": ["TauCeti/B.lean"], "merge_base": head},
+                selected={
+                    "mode": "scoped",
+                    "modules": ["TauCeti.B"],
+                    "changed": ["TauCeti/B.lean"],
+                    "merge_base": head,
+                },
                 official=SimpleNamespace(SCRIPTS=SCRIPTS, LEAN_ROOT="TauCeti", git=local_scope.git),
                 env={},
                 work=work,
@@ -471,7 +525,9 @@ class TestFastVerify(unittest.TestCase):
         # Ownership a change takes away can add findings in any file: the official script checks them all.
         (root / "TauCeti/B.lean").write_text("module\nnamespace TauCeti\nstructure Old : Type where\nend TauCeti\n")
         subprocess.run(["git", "-C", str(root), "commit", "-qam", "Old"], check=True)
-        head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True
+        ).stdout.strip()
         self.assertEqual(command("module\n"), ("lint-dot-notation.py", None))
 
     @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "Lean/Lake needed for native fixture")
@@ -508,7 +564,9 @@ class TestFastVerify(unittest.TestCase):
         dep_hash = json.loads((project / ".lake/build/lib/lean/RoFixture.trace").read_text())["depHash"]
         from tauceti_worker import expanded_cache
 
-        ltar_hash = expanded_cache.hashes(expanded_cache.native(project, base_env, tmp / "pool"), [ltar], tmp)[str(ltar)]
+        ltar_hash = expanded_cache.hashes(expanded_cache.native(project, base_env, tmp / "pool"), [ltar], tmp)[
+            str(ltar)
+        ]
         cache_dir = tmp / "cache"
         (cache_dir / "artifacts").mkdir(parents=True)
         shutil.copyfile(ltar, cache_dir / "artifacts" / f"{ltar_hash}.ltar")
@@ -518,7 +576,9 @@ class TestFastVerify(unittest.TestCase):
         )
         # Clean checkout build dir, then run `lake build` with _readonly_cache_env (LAKE_ARTIFACT_CACHE unset).
         shutil.rmtree(project / ".lake/build")
-        ro_env = fast_verify._readonly_cache_env({**base_env, "LAKE_CACHE_DIR": str(cache_dir), "LAKE_ARTIFACT_CACHE": "1"})
+        ro_env = fast_verify._readonly_cache_env(
+            {**base_env, "LAKE_CACHE_DIR": str(cache_dir), "LAKE_ARTIFACT_CACHE": "1"}
+        )
         out = subprocess.run(
             [str(prefix / "bin/lake"), "build", "+RoFixture"],
             cwd=project,

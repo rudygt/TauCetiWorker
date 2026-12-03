@@ -94,7 +94,10 @@ class TestLeanmrRoadmap(unittest.TestCase):
         env = dict(os.environ, XDG_CACHE_HOME=str(self.tmp / "cache"))
         return subprocess.run(
             [sys.executable, ROOT / "scripts/leanmr-roadmap", "--root", str(self.roadmaps), *args],
-            capture_output=True, text=True, cwd=self.checkout, env=env,
+            capture_output=True,
+            text=True,
+            cwd=self.checkout,
+            env=env,
         )
 
     def test_outline_lists_sections_targets_and_what_main_declares(self) -> None:

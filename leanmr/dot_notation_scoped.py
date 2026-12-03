@@ -56,7 +56,7 @@ def main(argv: list[str]) -> int:
     split = argv.index("--")
     scripts, cache, manifest_key, library_key, *added_json = argv[:split]
     added = {tuple(path) for path in json.loads(added_json[0])} if added_json else set()
-    lint_args = argv[split + 1:]
+    lint_args = argv[split + 1 :]
     sys.path.insert(0, scripts)
     import lean_source
 
@@ -84,7 +84,8 @@ def main(argv: list[str]) -> int:
         return sorted(map(list, owned))
 
     names = cached(
-        directory, f"namespaces-{digest}-{manifest_key}",
+        directory,
+        f"namespaces-{digest}-{manifest_key}",
         lambda: sorted(lean_source.mathlib_namespaces(known.mathlib_root, context)),
     )
     base_key = f"ownership-{digest}-{library_key}"
@@ -95,14 +96,17 @@ def main(argv: list[str]) -> int:
     else:
         owned = {tuple(path) for path in cached(directory, base_key, whole_library)} | added
     if added:
-        print("lint-dot-notation: this change adds the Tau Ceti namespaces "
-              + ", ".join(sorted(".".join(path) for path in added))
-              + "; added ownership only removes findings elsewhere, so the changed files are checked with it")
+        print(
+            "lint-dot-notation: this change adds the Tau Ceti namespaces "
+            + ", ".join(sorted(".".join(path) for path in added))
+            + "; added ownership only removes findings elsewhere, so the changed files are checked with it"
+        )
 
     root = library.parent
     changed = [
         root / (name.strip().replace(".", "/") + ".lean")
-        for name in known.only_modules.read_text().splitlines() if name.strip()
+        for name in known.only_modules.read_text().splitlines()
+        if name.strip()
     ]
 
     def rglob(self, pattern, *args, **kwargs):

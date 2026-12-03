@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Tests for the unchanged-HEAD expanded_cache fast path (TAUCETI_LEANMR=1)."""
 
-import _isolated_state  # noqa: F401
+import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
+
+# isort: split
 import shutil
 import subprocess
 import sys

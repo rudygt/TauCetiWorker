@@ -33,8 +33,16 @@ def harvest_round(cwd: Path, env: dict, logdir: Path, label: str, log=print) -> 
             log(f"leanmr: lemma store harvest skipped: no LeanMR at {src}")
             return
         command = [
-            sys.executable, "-c", "import sys; from leanmr.lemma_store import main; sys.exit(main(sys.argv[1:]))",
-            "harvest", "--checkout", str(cwd), "--label", label, "--modules", *modules,
+            sys.executable,
+            "-c",
+            "import sys; from leanmr.lemma_store import main; sys.exit(main(sys.argv[1:]))",
+            "harvest",
+            "--checkout",
+            str(cwd),
+            "--label",
+            label,
+            "--modules",
+            *modules,
         ]
         run_env = {**env, "PYTHONPATH": f"{src}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)}
         proc = subprocess.run(command, cwd=cwd, env=run_env, capture_output=True, text=True, timeout=TIMEOUT_SECONDS)

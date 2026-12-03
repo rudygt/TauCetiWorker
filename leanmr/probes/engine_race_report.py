@@ -106,14 +106,38 @@ def main() -> int:
                 parts.append(f"{role} x{len(ps)}: RSS {peak}, PSS {pss}")
             dirty = ""
             if arm == "fork" and scope != "all-open":
-                ends = [checks[(arm, native, scope, s)]["parts"]["child_private_dirty_kib_end"] >> 10 for s in SCENARIOS]
+                ends = [
+                    checks[(arm, native, scope, s)]["parts"]["child_private_dirty_kib_end"] >> 10 for s in SCENARIOS
+                ]
                 peaks = [p["max_private_dirty_kib"] >> 10 for p in roles.get("fork-child", [])]
                 dirty = f"{min(ends)}-{max(ends)} at end; sampled peak {max(peaks)}"
-            rows.append([label(arm, native), "3 files open" if scope == "all-open" else short(scope),
-                         str(m["max_total_rss_mib"]), str(m["max_total_pss_mib"]), "; ".join(parts), dirty])
-    out += ["### Memory (MiB). Totals are the largest sum over the arm's Lean processes in one 0.25 s sample; "
-            "per-role RSS is the largest VmHWM, PSS the largest sample", "",
-            table(["arm", "scope", "max total RSS", "max total PSS", "per role (largest process)", "fork child Private_Dirty per check"], rows), ""]
+            rows.append(
+                [
+                    label(arm, native),
+                    "3 files open" if scope == "all-open" else short(scope),
+                    str(m["max_total_rss_mib"]),
+                    str(m["max_total_pss_mib"]),
+                    "; ".join(parts),
+                    dirty,
+                ]
+            )
+    out += [
+        "### Memory (MiB). Totals are the largest sum over the arm's Lean processes in one 0.25 s sample; "
+        "per-role RSS is the largest VmHWM, PSS the largest sample",
+        "",
+        table(
+            [
+                "arm",
+                "scope",
+                "max total RSS",
+                "max total PSS",
+                "per role (largest process)",
+                "fork child Private_Dirty per check",
+            ],
+            rows,
+        ),
+        "",
+    ]
 
     rows = []
     for arm, native in CONFIGS:
@@ -126,11 +150,21 @@ def main() -> int:
                 entry[0 if p["native"] else 1] += 1
                 if not p["native"] and native:
                     entry[2].add(" ".join(p["cmd"].split()[1:2]) or "(exited before argv was read)")
-        rows.append([label(arm, native), "; ".join(
-            f"{r}: {y} mapped, {no} not" + (f" (unmapped: {', '.join(sorted(why))})" if why else "")
-            for r, (y, no, why) in sorted(roles.items()))])
-    out += ["### libmathlib_native.so in /proc/<pid>/maps (processes seen by the sampler)", "",
-            table(["arm", "per role"], rows), ""]
+        rows.append(
+            [
+                label(arm, native),
+                "; ".join(
+                    f"{r}: {y} mapped, {no} not" + (f" (unmapped: {', '.join(sorted(why))})" if why else "")
+                    for r, (y, no, why) in sorted(roles.items())
+                ),
+            ]
+        )
+    out += [
+        "### libmathlib_native.so in /proc/<pid>/maps (processes seen by the sampler)",
+        "",
+        table(["arm", "per role"], rows),
+        "",
+    ]
     print("\n".join(out))
     return 0
 

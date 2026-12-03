@@ -4039,7 +4039,9 @@ other contributors' claims, or the hard rules of the repo.
                 FORK=fork_owner,
                 WORKERID=w.cfg.wid,
                 ROADMAP_DIR="/opt/roadmap/" + os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap"),
-                **roadmap_reading("/opt/roadmap/" + os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap"), bubble=True),
+                **roadmap_reading(
+                    "/opt/roadmap/" + os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap"), bubble=True
+                ),
                 REVIEW_DIR="/opt/review",
                 RUBRICS=(
                     f"/opt/rubrics/{RUBRIC_BUNDLE}"

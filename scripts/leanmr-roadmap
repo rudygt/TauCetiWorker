@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""Read a TauCeti roadmap by its skeleton instead of in full.
+
+usage: leanmr-roadmap [--root DIR] outline AREA [--depth N]
+       leanmr-roadmap [--root DIR] show AREA ID [ID ...] [--no-suggested]
+       leanmr-roadmap [--root DIR] grep AREA PATTERN
+       leanmr-roadmap [--root DIR] areas [PATTERN]
+
+AREA is a roadmap directory under the roadmap root (`LocallyCompactAbelianGroups`, or a
+sub-roadmap such as `HilbertModules/HeisenbergImprimitivity`).
+
+outline  prints the README's opening paragraph and every heading with its section id, line range
+         and size in tokens. For each section it lists the `Suggested.lean` declarations tagged
+         with it (`README §0.3`) and marks with `+` those whose name the TauCeti checkout in the
+         current directory already declares (a name match is a hint, not proof the target is done).
+         A very long outline keeps only its top heading levels; --depth N shows N levels.
+show     prints sections by id (`0.3`), heading words (`Weil's lemma`), `#N` from the outline, or
+         lines (`L280-315`), subsections included, followed by the `Suggested.lean` declarations
+         tagged with them.
+grep     prints matching lines (a case-insensitive regex) with their section id and line number.
+areas    lists roadmaps whose name or title matches PATTERN (all of them without one).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+CHARS_PER_TOKEN = 3.6
+NUMBERED = re.compile(r"^(\d+(?:\.\d+)*)[.)]?\s")
+LAYER = re.compile(r"^(?:Layer|Part|Stage|Phase)\s+(\d+[A-Za-z]?)\b")
+SECTION_REF = re.compile(r"§\s?(\d+(?:\.\d+)*)")
+DECL = re.compile(
+    r"^\s*(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|public|nonrec|partial|unsafe|scoped)\s+)*"
+    r"(theorem|lemma|def|abbrev|structure|class|inductive|instance|opaque|axiom)\s+([^\s:({\[⦃]+)"
+)
+GIT_DECL = (
+    r"^[[:space:]]*(@\[[^]]*\][[:space:]]*)*((private|protected|noncomputable|public|nonrec|partial|unsafe)"
+    r"[[:space:]]+)*(theorem|lemma|def|abbrev|structure|class|inductive|opaque|axiom)[[:space:]]+[^[:space:]:({]+"
+)
+MAX_OUTLINE_LINES = 220
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "leanmr" / "roadmap"
+
+
+def tokens(text: str) -> int:
+    return round(len(text) / CHARS_PER_TOKEN)
+
+
+def ktok(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+@dataclass
+class Section:
+    index: int
+    level: int
+    title: str
+    start: int  # 1-based line of the heading
+    end: int = 0  # last line, subsections included
+    ident: str = ""
+    targets: list[str] = field(default_factory=list)
+
+
+def sections(lines: list[str]) -> list[Section]:
+    out: list[Section] = []
+    fence = False
+    for n, line in enumerate(lines, 1):
+        if line.lstrip().startswith("```"):
+            fence = not fence
+        if fence or not line.startswith("#"):
+            continue
+        hashes = len(line) - len(line.lstrip("#"))
+        if hashes > 6 or not line[hashes:hashes + 1].isspace():
+            continue
+        title = line[hashes:].strip()
+        sec = Section(len(out) + 1, hashes, title, n)
+        if m := NUMBERED.match(title):
+            sec.ident = m.group(1)
+        elif m := LAYER.match(title):
+            sec.ident = m.group(1)
+        out.append(sec)
+    for i, sec in enumerate(out):
+        nxt = next((s.start for s in out[i + 1:] if s.level <= sec.level), len(lines) + 1)
+        sec.end = nxt - 1
+    return out
+
+
+def suggested(path: Path) -> dict[str, list[tuple[str, str]]]:
+    """README section id -> [(declaration name, its source text)] from Suggested.lean docstrings."""
+    if not path.is_file():
+        return {}
+    lines = path.read_text(errors="replace").splitlines()
+    out: dict[str, list[tuple[str, str]]] = {}
+    doc: list[str] = []
+    in_doc = False
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.lstrip().startswith("/--"):
+            doc, in_doc = [line], "-/" not in line.split("/--", 1)[1]
+        elif in_doc:
+            doc.append(line)
+            in_doc = "-/" not in line
+        elif m := DECL.match(line):
+            refs = SECTION_REF.findall(" ".join(doc))
+            j = i + 1
+            while j < len(lines) and lines[j].strip() and not lines[j].lstrip().startswith(("/--", "/-!")):
+                j += 1
+            body = "\n".join(doc + lines[i:j])
+            for ref in dict.fromkeys(refs):
+                out.setdefault(ref, []).append((m.group(2), body))
+            doc = []
+            i = j
+            continue
+        elif line.strip():
+            doc = [] if not line.lstrip().startswith("--") else doc
+        i += 1
+    return out
+
+
+def declared_names(checkout: Path) -> set[str]:
+    """Final components of the names TauCeti's committed sources declare, cached by tree."""
+    try:
+        tree = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD:TauCeti"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return set()
+    cached = CACHE / f"names-{tree}.json"
+    try:
+        return set(json.loads(cached.read_text()))
+    except (OSError, ValueError):
+        pass
+    res = subprocess.run(["git", "-C", str(checkout), "grep", "-h", "-o", "-E", GIT_DECL, "HEAD", "--", "TauCeti"],
+                         capture_output=True, text=True)
+    names = set()
+    for line in res.stdout.splitlines():
+        name = line.split(":", 1)[1] if line.startswith("HEAD:") else line
+        names.add(name.split()[-1].rpartition(".")[2])
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = cached.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted(names)))
+    tmp.replace(cached)
+    for old in sorted(CACHE.glob("names-*.json"), key=lambda p: p.stat().st_mtime)[:-4]:
+        old.unlink(missing_ok=True)
+    return names
+
+
+def resolve(root: Path, area: str) -> Path:
+    path = Path(area)
+    if path.name == "README.md":
+        path = path.parent
+    for candidate in (path, root / path):
+        if (candidate / "README.md").is_file():
+            return candidate
+    raise SystemExit(f"leanmr-roadmap: no roadmap `{area}` under {root} (try `leanmr-roadmap areas {path.name}`)")
+
+
+def find(secs: list[Section], key: str, nlines: int) -> tuple[int, int, str]:
+    if m := re.fullmatch(r"L?(\d+)-(\d+)", key):
+        a, b = int(m.group(1)), min(int(m.group(2)), nlines)
+        return a, b, f"lines {a}-{b}"
+    if m := re.fullmatch(r"#(\d+)", key):
+        hit = [s for s in secs if s.index == int(m.group(1))]
+    else:
+        hit = [s for s in secs if s.ident == key.lstrip("§")]
+        if not hit:
+            words = key.lower()
+            hit = [s for s in secs if words in s.title.lower()]
+    if not hit:
+        raise SystemExit(f"leanmr-roadmap: no section `{key}`; see `leanmr-roadmap outline`")
+    if len(hit) > 1:
+        names = "; ".join(f"#{s.index} {s.title}" for s in hit[:8])
+        raise SystemExit(f"leanmr-roadmap: `{key}` matches several sections: {names}")
+    s = hit[0]
+    return s.start, s.end, s.title
+
+
+def section_of(secs: list[Section], line: int) -> Section | None:
+    best = None
+    for s in secs:
+        if s.start <= line <= s.end and (best is None or s.level >= best.level):
+            best = s
+    return best
+
+
+def outline(root: Path, area: str, checkout: Path, depth: int | None = None) -> None:
+    folder = resolve(root, area)
+    text = (folder / "README.md").read_text(errors="replace")
+    lines = text.splitlines()
+    secs = sections(lines)
+    tagged = suggested(folder / "Suggested.lean")
+    have = declared_names(checkout) if tagged else set()
+    rel = folder.relative_to(root) if folder.is_relative_to(root) else folder
+    print(f"{rel}/README.md: {len(lines)} lines, ~{ktok(tokens(text))} tokens. "
+          f"Read only the sections you need: leanmr-roadmap show {rel} ID [ID ...]")
+    body = [ln for ln in lines[1:(secs[1].start - 1 if len(secs) > 1 else len(lines))]]
+    para = " ".join(" ".join(body).split())
+    if para:
+        print(f"Opening: {para[:900]}{' …' if len(para) > 900 else ''}")
+    links = sorted(set(re.findall(r"\]\(\.\./([^)#]+?)/README\.md", text)))
+    if links:
+        print("Links to roadmaps: " + ", ".join(links))
+    total = sum(len(v) for v in tagged.values())
+    if tagged:
+        done = sum(1 for v in tagged.values() for name, _ in v if name.rpartition(".")[2] in have)
+        print(f"Suggested.lean: {total} declarations tagged with README sections; "
+              f"{done} names already declared in TauCeti (+).")
+    levels = sorted({s.level for s in secs})
+    if depth is not None:
+        shown_levels = set(levels[:max(1, depth)])
+    else:
+        shown_levels = set(levels)
+        while len(shown_levels) > 1 and sum(
+            1 + (s.level in shown_levels and s.ident in tagged) for s in secs if s.level in shown_levels
+        ) > MAX_OUTLINE_LINES:
+            shown_levels.discard(max(shown_levels))
+    hidden = sum(1 for s in secs if s.level not in shown_levels)
+    if hidden:
+        print(f"{hidden} deeper headings hidden: `show ID` prints a section with its subsections, "
+              f"`outline {rel} --depth {len(shown_levels) + 1}` lists one more level.")
+    print()
+    print(f"{'id':>9}  {'lines':>11} {'~tok':>6}  heading")
+    for s in secs:
+        if s.level not in shown_levels:
+            continue
+        own_end = next((t.start - 1 for t in secs if t.start > s.start and t.level in shown_levels), s.end)
+        size = tokens("\n".join(lines[s.start - 1:own_end]))
+        ident = s.ident or f"#{s.index}"
+        heading = "  " * max(0, s.level - 2) + s.title
+        print(f"{ident:>9}  {s.start:>5}-{s.end:<5} {ktok(size):>6}  {heading[:88]}")
+        if s.ident and s.ident in tagged:
+            names = [(n, n.rpartition(".")[2] in have) for n, _ in tagged[s.ident]]
+            shown = ", ".join(f"{'+' if ok else ''}{n}" for n, ok in names[:6])
+            more = f", … {len(names) - 6} more" if len(names) > 6 else ""
+            print(f"{'':>9}  {'':>11} {'':>6}    targets {sum(ok for _, ok in names)}/{len(names)}: {shown}{more}")
+
+
+def show(root: Path, area: str, keys: list[str], with_suggested: bool) -> None:
+    folder = resolve(root, area)
+    lines = (folder / "README.md").read_text(errors="replace").splitlines()
+    secs = sections(lines)
+    tagged = suggested(folder / "Suggested.lean") if with_suggested else {}
+    for key in keys:
+        a, b, label = find(secs, key, len(lines))
+        print(f"===== {folder.name}/README.md {a}-{b}: {label}")
+        print("\n".join(lines[a - 1:b]).rstrip())
+        ids = {s.ident for s in secs if s.ident and a <= s.start <= b}
+        decls = [(ident, body) for ident in sorted(ids) for _, body in tagged.get(ident, [])]
+        if decls:
+            print(f"----- Suggested.lean declarations tagged with these sections ({len(decls)}; optional guidance)")
+            for _, body in decls:
+                print(body.rstrip())
+                print()
+
+
+def grep(root: Path, area: str, pattern: str) -> int:
+    folder = resolve(root, area)
+    lines = (folder / "README.md").read_text(errors="replace").splitlines()
+    secs = sections(lines)
+    rx = re.compile(pattern, re.IGNORECASE)
+    hits = 0
+    for n, line in enumerate(lines, 1):
+        if rx.search(line):
+            s = section_of(secs, n)
+            where = (s.ident or f"#{s.index}") if s else "-"
+            print(f"{where:>7} L{n}: {line.strip()[:200]}")
+            hits += 1
+            if hits >= 80:
+                print("(first 80 matches; narrow the pattern)")
+                break
+    return 0 if hits else 1
+
+
+def areas(root: Path, pattern: str | None) -> None:
+    rx = re.compile(pattern, re.IGNORECASE) if pattern else None
+    rows = []
+    for readme in sorted(root.rglob("README.md")):
+        folder = readme.parent
+        if folder == root:
+            continue
+        with readme.open(errors="replace") as f:
+            title = f.readline().lstrip("#").strip()
+        name = folder.relative_to(root).as_posix()
+        if rx and not (rx.search(name) or rx.search(title)):
+            continue
+        rows.append((name, ktok(tokens(readme.read_text(errors="replace"))), title))
+    for name, size, title in rows:
+        print(f"{name:48} {size:>6}  {title[:90]}")
+    if not rows:
+        print("leanmr-roadmap: no roadmap matches", file=sys.stderr)
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    root = Path(os.environ.get("LEANMR_ROADMAP_DIR", "TauCetiRoadmap"))
+    if argv[0] == "--root" and len(argv) > 1:
+        root, argv = Path(argv[1]), argv[2:]
+    elif argv[0].startswith("--root="):
+        root, argv = Path(argv[0].split("=", 1)[1]), argv[1:]
+    if not argv:
+        print(__doc__.strip())
+        return 2
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "outline" and len(rest) in (1, 3) and (len(rest) == 1 or rest[1] == "--depth"):
+        outline(root, rest[0], Path.cwd(), int(rest[2]) if len(rest) == 3 else None)
+    elif cmd == "show" and len(rest) >= 2:
+        with_suggested = "--no-suggested" not in rest
+        show(root, rest[0], [k for k in rest[1:] if k != "--no-suggested"], with_suggested)
+    elif cmd == "grep" and len(rest) == 2:
+        return grep(root, rest[0], rest[1])
+    elif cmd == "areas" and len(rest) <= 1:
+        areas(root, rest[0] if rest else None)
+    else:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(0)

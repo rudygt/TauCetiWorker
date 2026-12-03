@@ -43,6 +43,7 @@ from .agents import (
     resolve_codex_model_access,
     review_in_bubble,
     review_roadmap,
+    roadmap_reading,
     run_agent_host,
     run_in_bubble,
     run_to_logfile,
@@ -4038,6 +4039,7 @@ other contributors' claims, or the hard rules of the repo.
                 FORK=fork_owner,
                 WORKERID=w.cfg.wid,
                 ROADMAP_DIR="/opt/roadmap/" + os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap"),
+                **roadmap_reading("/opt/roadmap/" + os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap"), bubble=True),
                 REVIEW_DIR="/opt/review",
                 RUBRICS=(
                     f"/opt/rubrics/{RUBRIC_BUNDLE}"
@@ -4068,6 +4070,7 @@ other contributors' claims, or the hard rules of the repo.
         FORK=fork_owner,
         WORKERID=w.cfg.wid,
         ROADMAP_DIR=str(refs / "roadmap" / os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")),
+        **roadmap_reading(str(refs / "roadmap" / os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap"))),
         REVIEW_DIR=str(refs / "review"),
         RUBRICS=(str(bundle) if bundle is not None else f"{refs / 'review' / 'rubrics'} (read every .md file in it)"),
         SOURCE_GUIDANCE=source_guidance,

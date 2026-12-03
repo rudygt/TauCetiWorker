@@ -6,7 +6,11 @@ Iterate with the round's warm Lean session: after each edit, run
 built imports and prints `file:line:col: severity: message` lines. It elaborates again only from
 your first edited declaration, and only the edited proof when you keep its statement, so an edit
 at the end of a file checks in well under a second and an edit inside one proof costs about as
-long as that proof. Warnings count as failures because TauCeti builds with `warningAsError`.
+long as that proof. Warnings count as failures because TauCeti builds with `warningAsError`. It applies the edits Lean
+spells out itself (unused simp arguments, deprecated names with their replacement, `Try this` character
+diffs), keeps them only if the re-check adds no diagnostic, and prints a `fixed:` line for each: re-read
+those lines before you edit near them. For an unknown identifier or constant it prints the closest
+Mathlib and Tau Ceti theorem names (`leanmr: did you mean ...`).
 Without a live session it falls back to `lake build` on the same modules. When you change a
 statement, name or instance other modules use, run `lake build` on that module first, then check
 the modules that import it (`grep -rl "import TauCeti.Topology.CompactOpen" TauCeti`).

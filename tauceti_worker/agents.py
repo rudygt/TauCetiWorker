@@ -818,6 +818,36 @@ def quality_scope() -> str:
     )
 
 
+def roadmap_reading(roadmap_dir: str, bubble: bool = False) -> dict[str, str]:
+    """How the roadmap prompt has the agent read roadmap READMEs: in full, or by outline under LeanMR.
+
+    A README is a median of ~35k tokens (up to ~500k), read in the round's first turns and so
+    re-read by every later model request; the outline is ~5% of it."""
+    if bubble or not leanmr_session.enabled(os.environ):
+        return dict(
+            ROADMAP_READING="Read its `README.md` in full; it is definitive, while `Suggested.lean` is optional guidance.",
+            PREREQ_READING="Read the prerequisite roadmap's README",
+        )
+    tool = f'"{sys.executable}" "{wrapper_bin()}/leanmr-roadmap" --root "{roadmap_dir}"'
+    return dict(
+        ROADMAP_READING=(
+            "Its `README.md` is definitive, while `Suggested.lean` is optional guidance. Do not read the README "
+            "whole: it is often tens of thousands of tokens, and everything you read stays in your context for "
+            f"the rest of the round. First run `{tool} outline <roadmap>`: it prints the opening paragraph and "
+            "every section with its id, line range and size, and under each section the `Suggested.lean` "
+            "targets tagged with it, marking with `+` the names `main` already declares (a hint: confirm in the "
+            f"source before treating a target as done). Then read what you need with `{tool} show <roadmap> "
+            "ID [ID ...]`: the sections on conventions and on how to read the build, the section of the "
+            "milestone you consider and the sections it names as its prerequisites. To find where the README "
+            f"discusses a name or topic (scope, ownership, supplier contracts), use `{tool} grep <roadmap> "
+            "PATTERN` rather than paging through the file."
+        ),
+        PREREQ_READING=(
+            f"Run `{tool} outline` on the prerequisite roadmap and read the sections that assign the target"
+        ),
+    )
+
+
 def local_verification(policy: str, bubble: bool = False) -> str:
     """The shared verification rules and scope recipe every authoring/repair prompt embeds."""
     if policy not in {"ordinary", "full-lint", "lint-repair", "bump"}:

@@ -177,10 +177,15 @@ class TestRoadmapPrompt(unittest.TestCase):
         self.assertIn("Do not read the README whole", leanmr)
         self.assertNotIn("Read its `README.md` in full", leanmr)
         self.assertIn("outline` on the prerequisite roadmap", leanmr)
+        self.assertIn('/leanmr-prs" area <roadmap>', leanmr)
+        self.assertIn('/leanmr-prs" grep PATTERN', leanmr)
+        self.assertNotIn("--limit 100 --json number,title,headRefName,body", leanmr)
         plain = self.render(False)
         self.assertIn("Read its `README.md` in full; it is definitive", plain)
         self.assertIn("Read the prerequisite roadmap's README,", plain)
         self.assertNotIn("leanmr-roadmap", plain)
+        self.assertNotIn("leanmr-prs", plain)
+        self.assertIn("gh pr list --repo TauCetiProject/TauCeti --state open --limit 100", plain)
 
 
 if __name__ == "__main__":

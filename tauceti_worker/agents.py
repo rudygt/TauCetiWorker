@@ -819,15 +819,24 @@ def quality_scope() -> str:
 
 
 def roadmap_reading(roadmap_dir: str, bubble: bool = False) -> dict[str, str]:
-    """How the roadmap prompt has the agent read roadmap READMEs: in full, or by outline under LeanMR.
+    """How the roadmap prompt has the agent read roadmap READMEs and check open work: in full, or
+    through the outline and PR summary tools under LeanMR.
 
     A README is a median of ~35k tokens (up to ~500k), read in the round's first turns and so
-    re-read by every later model request; the outline is ~5% of it."""
+    re-read by every later model request; the outline is ~5% of it. Likewise the open PR list:
+    1,780 open PRs on 2026-12-03 (~2.4M tokens of descriptions), of which `--limit 100` showed the
+    newest 100 and Codex kept the first ~10k tokens; `leanmr-prs area` lists one roadmap's."""
     if bubble or not leanmr_session.enabled(os.environ):
         return dict(
             ROADMAP_READING="Read its `README.md` in full; it is definitive, while `Suggested.lean` is optional guidance.",
             PREREQ_READING="Read the prerequisite roadmap's README",
+            OPEN_WORK=(
+                "List the PRs already in flight and read their titles and descriptions: `gh pr list --repo "
+                "TauCetiProject/TauCeti --state open --limit 100 --json number,title,headRefName,body`. Also skim "
+                "recently MERGED PRs (`--state merged`) so you build on, rather than repeat, what already landed."
+            ),
         )
+    prs = f'"{sys.executable}" "{wrapper_bin()}/leanmr-prs"'
     tool = f'"{sys.executable}" "{wrapper_bin()}/leanmr-roadmap" --root "{roadmap_dir}"'
     return dict(
         ROADMAP_READING=(
@@ -847,6 +856,15 @@ def roadmap_reading(roadmap_dir: str, bubble: bool = False) -> dict[str, str]:
         ),
         PREREQ_READING=(
             f"Run `{tool} outline` on the prerequisite roadmap and read the sections that assign the target"
+        ),
+        OPEN_WORK=(
+            "Check what is in flight and what has landed with "
+            f"`{prs} area <roadmap>`: it lists the roadmap's open PRs (well over a thousand are open "
+            "across the project, so do not run `gh pr list` over them) with their review state and "
+            "target id, and its recently merged ones. Read the description of any that looks close with "
+            f"`{prs} show N`. Before settling on a target, search every open PR and the landed commits for "
+            f"its key declaration name or phrase with `{prs} grep PATTERN`; a target can be in flight "
+            "under another roadmap. Build on, rather than repeat, what already landed."
         ),
     )
 

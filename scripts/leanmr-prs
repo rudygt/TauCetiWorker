@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Check a target against open and landed TauCeti work without reading every PR.
+
+usage: leanmr-prs [--repo OWNER/NAME] area AREA
+       leanmr-prs [--repo OWNER/NAME] show N [N ...]
+       leanmr-prs [--repo OWNER/NAME] grep PATTERN
+
+area  lists the open PRs for a roadmap, one line each (number, age, review state, title, target
+      id), then the roadmap's recently merged PRs. A PR is the roadmap's when it carries the
+      `roadmap/AREA` label or its `tauceti-target` marker names the roadmap.
+show  prints PRs' descriptions and the files they change.
+grep  searches the titles and descriptions of every open PR, then the commit messages on the
+      checkout's history (what has landed), for a case-insensitive regex: a declaration name,
+      a definition, a topic.
+
+The open list is fetched whole (well over a thousand PRs) once and kept for ten minutes.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import UTC, datetime
+from pathlib import Path
+
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "leanmr" / "prs"
+TTL = int(os.environ.get("LEANMR_PRS_TTL", "600"))
+TARGET = re.compile(r"<!--\s*tauceti-target:v1\s+(\{.*?\})\s*-->")
+MERGED_PREFIX = "[Merged by Bors] - "
+STATES = {  # label -> short review state, most advanced first
+    "bors-staging": "merging",
+    "ready-to-merge": "ready",
+    "merge-conflict": "conflict",
+    "ci-failed": "ci-failed",
+    "awaiting-author": "awaiting-author",
+}
+MAX_AREA = 60
+MAX_GREP = 40
+MAX_BODY = 12000
+
+
+def gh(*args: str) -> list | dict:
+    out = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=300)
+    if out.returncode != 0:
+        raise SystemExit(f"leanmr-prs: gh {' '.join(args[:3])} failed: {out.stderr.strip()[:400]}")
+    return json.loads(out.stdout)
+
+
+def cached(name: str, fetch) -> list:
+    """`fetch()`'s result, reused for TTL seconds; one fetch at a time across processes."""
+    CACHE.mkdir(parents=True, exist_ok=True)
+    path = CACHE / f"{name}.json"
+    with open(CACHE / f"{name}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with contextlib.suppress(OSError, ValueError):
+            if time.time() - path.stat().st_mtime < TTL:
+                return json.loads(path.read_text())
+        data = fetch()
+        tmp = path.with_suffix(f".tmp{os.getpid()}")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(path)
+        return data
+
+
+def open_prs(repo: str) -> list[dict]:
+    return cached(
+        "open-" + repo.replace("/", "-"),
+        lambda: gh("pr", "list", "--repo", repo, "--state", "open", "--limit", "10000",
+                   "--json", "number,title,body,labels,createdAt"),
+    )
+
+
+def labels(pr: dict) -> list[str]:
+    return [lab["name"] for lab in pr.get("labels") or []]
+
+
+def target(pr: dict) -> dict:
+    m = TARGET.search(pr.get("body") or "")
+    with contextlib.suppress(ValueError):
+        return json.loads(m.group(1)) if m else {}
+    return {}
+
+
+def roadmap_of(pr: dict) -> str:
+    focus = target(pr).get("focus")
+    if focus:
+        return str(focus)
+    named = [n.removeprefix("roadmap/") for n in labels(pr) if n.startswith("roadmap/")]
+    return named[0] if named else "-"
+
+
+def state(pr: dict) -> str:
+    have = set(labels(pr))
+    return next((short for lab, short in STATES.items() if lab in have), "open")
+
+
+def age(stamp: str | None) -> str:
+    if not stamp:
+        return "?"
+    days = (datetime.now(UTC) - datetime.fromisoformat(stamp.replace("Z", "+00:00"))).days
+    return f"{days}d"
+
+
+def belongs(pr: dict, area: str) -> bool:
+    top = area.split("/")[0]
+    focus = str(target(pr).get("focus") or "")
+    return f"roadmap/{top}" in labels(pr) or focus == area or focus.startswith(area + "/") or (
+        "/" in area and focus == top
+    )
+
+
+def area(repo: str, name: str) -> int:
+    name = name.strip("/")
+    prs = open_prs(repo)
+    mine = sorted((p for p in prs if belongs(p, name)), key=lambda p: -p["number"])
+    loose = sum(1 for p in prs if not target(p) and not any(n.startswith("roadmap/") for n in labels(p)))
+    print(f"{len(prs)} open PRs in {repo}; {len(mine)} for {name} (its `roadmap/{name.split('/')[0]}` label or "
+          f"a target marker naming it). {loose} carry neither: `leanmr-prs grep` covers those too.")
+    if mine:
+        print("\nopen:")
+        for p in mine[:MAX_AREA]:
+            t = target(p)
+            where = f" [{t['focus']}]" if t.get("focus") and t["focus"] != name else ""
+            ident = f"  target {t['id']}" if t.get("id") else ""
+            print(f"  #{p['number']:<6} {age(p.get('createdAt')):>4} {state(p):<15} {p['title'][:110]}{where}{ident}")
+        if len(mine) > MAX_AREA:
+            print(f"  … {len(mine) - MAX_AREA} older ones; `leanmr-prs grep` searches all of them.")
+    top = name.split("/")[0]
+    closed = cached(
+        "merged-" + repo.replace("/", "-") + "-" + top,
+        lambda: gh("pr", "list", "--repo", repo, "--state", "closed", "--label", f"roadmap/{top}",
+                   "--limit", "100", "--json", "number,title,closedAt"),
+    )
+    merged = sorted((p for p in closed if p["title"].startswith(MERGED_PREFIX)),
+                    key=lambda p: p.get("closedAt") or "", reverse=True)[:30]
+    if merged:
+        print(f"\nmerged recently (roadmap/{top}, newest first; `git grep` the checkout for what they declare):")
+        for p in merged:
+            print(f"  #{p['number']:<6} {(p.get('closedAt') or '')[:10]} {p['title'].removeprefix(MERGED_PREFIX)[:110]}")
+    print("\n`leanmr-prs show N` prints one PR's description and files; `leanmr-prs grep PATTERN` "
+          "searches every open PR and the landed commits.")
+    return 0
+
+
+def show(repo: str, numbers: list[str]) -> int:
+    for n in numbers:
+        pr = gh("pr", "view", n.lstrip("#"), "--repo", repo,
+                "--json", "number,title,state,body,labels,files,createdAt,closedAt")
+        body = (pr.get("body") or "").strip()
+        status = state(pr) if pr["state"] == "OPEN" else (
+            "merged" if pr["title"].startswith(MERGED_PREFIX) or pr["state"] == "MERGED" else "closed unmerged")
+        print(f"===== #{pr['number']} {status}, roadmap {roadmap_of(pr)}: {pr['title'].removeprefix(MERGED_PREFIX)}")
+        if len(body) > MAX_BODY:
+            body = body[:MAX_BODY] + f"\n… ({len(body) - MAX_BODY} more characters)"
+        print(body)
+        files = pr.get("files") or []
+        if files:
+            print(f"----- files ({len(files)})")
+            for f in files[:80]:
+                print(f"  {f['path']} +{f.get('additions', 0)} -{f.get('deletions', 0)}")
+            if len(files) > 80:
+                print(f"  … {len(files) - 80} more")
+        print()
+    return 0
+
+
+def grep(repo: str, pattern: str) -> int:
+    try:
+        rx = re.compile(pattern, re.IGNORECASE)
+    except re.error as e:
+        raise SystemExit(f"leanmr-prs: bad pattern: {e}") from e
+    hits = 0
+    prs = open_prs(repo)
+    for p in sorted(prs, key=lambda p: -p["number"]):
+        text = (p.get("title") or "") + "\n" + (p.get("body") or "")
+        if not rx.search(text):
+            continue
+        hits += 1
+        if hits <= MAX_GREP:
+            print(f"#{p['number']:<6} {state(p):<15} [{roadmap_of(p)}] {p['title'][:100]}")
+            for line in [ln for ln in (p.get("body") or "").splitlines() if rx.search(ln)][:2]:
+                print(f"         {line.strip()[:160]}")
+    if hits > MAX_GREP:
+        print(f"… {hits - MAX_GREP} more open PRs match; narrow the pattern.")
+    print(f"{hits} of {len(prs)} open PRs match.")
+    log = subprocess.run(
+        ["git", "log", "HEAD", "--since=120.days", "-i", "-E", f"--grep={pattern}", "-n", "25",
+         "--format=%h %ad %s", "--date=short"],
+        capture_output=True, text=True,
+    )
+    landed = log.stdout.strip()
+    if log.returncode == 0:
+        print(f"\nlanded in the last 120 days (commit messages on this checkout's history):\n{landed or '  none'}")
+    return 0 if hits or landed else 1
+
+
+def main(argv: list[str]) -> int:
+    repo = os.environ.get("LEANMR_PRS_REPO", "TauCetiProject/TauCeti")
+    if argv[:1] == ["--repo"] and len(argv) > 1:
+        repo, argv = argv[1], argv[2:]
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "area" and len(rest) == 1:
+        return area(repo, rest[0])
+    if cmd == "show" and rest:
+        return show(repo, rest)
+    if cmd == "grep" and len(rest) == 1:
+        return grep(repo, rest[0])
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(0)

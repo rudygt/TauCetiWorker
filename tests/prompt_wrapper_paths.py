@@ -88,6 +88,7 @@ CALL_SITES = {
         ROADMAP_DIR="/opt/roadmap/TauCetiRoadmap",
         ROADMAP_READING="Read its `README.md` in full.",
         PREREQ_READING="Read the prerequisite roadmap's README",
+        OPEN_WORK="List the PRs already in flight.",
         REVIEW_DIR="/opt/review",
         RUBRICS="/opt/rubrics/rubrics.md",
         SOURCE_GUIDANCE="",

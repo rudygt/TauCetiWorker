@@ -707,7 +707,8 @@ def _style_captured(ctx: Context, procs: list[subprocess.Popen], lock: threading
 
 
 def _dot_notation_command(ctx: Context) -> tuple[list[str], tempfile.TemporaryDirectory | None]:
-    """The dot-notation lint's command: `dot_notation_scoped.py` when the change leaves ownership alone."""
+    """The dot-notation lint's command: `dot_notation_scoped.py` when the change leaves ownership alone
+    or only adds to it, the official lint over the merge-base tree when it takes ownership away."""
     lean_source = load_script(ctx.official.SCRIPTS, "lean_source.py")
     paths = [module_path(module) for module in (*ctx.modules, *ctx.deleted)]  # deletions change ownership too
 
@@ -730,14 +731,16 @@ def _dot_notation_command(ctx: Context) -> tuple[list[str], tempfile.TemporaryDi
         ctx.root / ".lake/dot-notation-context/context.json",
     ]
     official = [sys.executable, ctx.official.SCRIPTS / "lint-dot-notation.py"]
-    if owned(ctx.base_tree(paths)) == owned(ctx.root):
+    base_owned, now_owned = owned(ctx.base_tree(paths)), owned(ctx.root)
+    if base_owned <= now_owned:
         args = [*common, "--only-modules", ctx.modules_file, "--base-source-root", library]
         try:
             keys = ctx.git("rev-parse", f"{ctx.merge_base}:lake-manifest.json", f"{ctx.merge_base}:{ctx.library}").split()
         except subprocess.CalledProcessError:
             return [*map(str, official), *map(str, args)], None
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "leanmr" / "dot-notation"
-        scoped = [sys.executable, HERE / "dot_notation_scoped.py", ctx.official.SCRIPTS, cache, *(k.decode() for k in keys)]
+        added = json.dumps(sorted(map(list, now_owned - base_owned)))
+        scoped = [sys.executable, HERE / "dot_notation_scoped.py", ctx.official.SCRIPTS, cache, *(k.decode() for k in keys), added]
         return [*map(str, scoped), "--", *map(str, args)], None
     if ctx.selected["mode"] != "scoped":
         return [*map(str, official), *map(str, common)], None
@@ -752,12 +755,19 @@ def _dot_notation_command(ctx: Context) -> tuple[list[str], tempfile.TemporaryDi
 
 def dot_notation(ctx: Context) -> None:
     """local_checks.dot_notation, with the current library standing in for the merge-base one when
-    the change leaves ownership alone.
+    the change leaves ownership alone or only adds to it.
 
     The script reads the merge-base tree only to compare which namespaces TauCeti owns, a union
     over files. Unchanged files add the same paths to both sides, so when the changed files add the
     same paths before and after, the current tree compares equal exactly as the base tree would,
     and the whole library owns what it owned at the merge base (see `dot_notation_scoped.py`).
+
+    When the changed files own more than they did (a new structure or class, the usual new PR), the
+    official script checks every file. But a declaration is a finding only when its namespace path
+    is NOT owned, so added ownership can only remove findings from unchanged files, and removed
+    findings never fail the lint. The changed files are then checked against the merge-base
+    ownership plus the added paths, which is the current library's ownership. Ownership a change
+    takes away (a deleted or renamed type) can add findings anywhere: that keeps the full check.
     """
     cmd, tmp = _dot_notation_command(ctx)
     try:

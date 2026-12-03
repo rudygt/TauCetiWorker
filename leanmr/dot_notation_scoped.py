@@ -4,12 +4,18 @@ The official lint reads and hashes every TauCeti and Mathlib source on each run 
 10 s alone and 34 s next to a build) for two whole-tree inputs: the namespace names Mathlib's
 sources use, and the namespaces TauCeti's sources own. Its findings come from the `--only-modules`
 files alone. fast_verify runs this only for a scoped change that leaves TauCeti's ownership as it
-was at the merge base, so both inputs are functions of keys it passes in: the merge-base Lake
-manifest (which pins Mathlib) and the merge-base library tree. They are cached under those keys
-and the parser's own bytes, and the official `main` then runs with its library listing narrowed
-to the changed files.
+was at the merge base or only adds to it, so both inputs are functions of keys it passes in: the
+merge-base Lake manifest (which pins Mathlib) and the merge-base library tree, plus ADDED, the
+JSON list of namespace paths the changed files own now and did not before. Unchanged files own
+what they owned at the merge base, so the merge-base ownership plus ADDED is the current one.
+The two are cached under the keys and the parser's own bytes, and the official `main` then runs
+with its library listing narrowed to the changed files.
 
-usage: dot_notation_scoped.py SCRIPTS CACHE MANIFEST_KEY LIBRARY_KEY -- LINT_ARGS...
+Added ownership alone would make the official script check every file. It cannot add a finding
+there: a declaration is one only when its namespace path is not owned. So the changed files are
+checked exactly as the official `--only-modules` run checks them when ownership is unchanged.
+
+usage: dot_notation_scoped.py SCRIPTS CACHE MANIFEST_KEY LIBRARY_KEY [ADDED] -- LINT_ARGS...
 """
 
 import argparse
@@ -24,17 +30,22 @@ import unicodedata
 CACHE_ENTRIES = 8
 
 
-def cached(directory: pathlib.Path, name: str, compute):
-    path = directory / f"{name}.json"
+def stored(directory: pathlib.Path, name: str):
     try:
-        return json.loads(path.read_text())
+        return json.loads((directory / f"{name}.json").read_text())
     except (OSError, ValueError):
-        pass
+        return None
+
+
+def cached(directory: pathlib.Path, name: str, compute):
+    value = stored(directory, name)
+    if value is not None:
+        return value
     value = compute()
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=directory, suffix=".tmp", delete=False) as stream:
         json.dump(value, stream)
-    os.replace(stream.name, path)
+    os.replace(stream.name, directory / f"{name}.json")
     kind = name.split("-", 1)[0]
     for stale in sorted(directory.glob(f"{kind}-*.json"), key=lambda p: p.stat().st_mtime)[:-CACHE_ENTRIES]:
         stale.unlink(missing_ok=True)
@@ -43,7 +54,8 @@ def cached(directory: pathlib.Path, name: str, compute):
 
 def main(argv: list[str]) -> int:
     split = argv.index("--")
-    scripts, cache, manifest_key, library_key = argv[:split]
+    scripts, cache, manifest_key, library_key, *added_json = argv[:split]
+    added = {tuple(path) for path in json.loads(added_json[0])} if added_json else set()
     lint_args = argv[split + 1:]
     sys.path.insert(0, scripts)
     import lean_source
@@ -75,7 +87,17 @@ def main(argv: list[str]) -> int:
         directory, f"namespaces-{digest}-{manifest_key}",
         lambda: sorted(lean_source.mathlib_namespaces(known.mathlib_root, context)),
     )
-    owned = cached(directory, f"ownership-{digest}-{library_key}", whole_library)
+    base_key = f"ownership-{digest}-{library_key}"
+    if added and stored(directory, base_key) is None:
+        # The current tree owns more than the merge base: its ownership must not be kept under the
+        # merge base's key, where a later change from that base would read it as the base's.
+        owned = {tuple(path) for path in whole_library()}
+    else:
+        owned = {tuple(path) for path in cached(directory, base_key, whole_library)} | added
+    if added:
+        print("lint-dot-notation: this change adds the Tau Ceti namespaces "
+              + ", ".join(sorted(".".join(path) for path in added))
+              + "; added ownership only removes findings elsewhere, so the changed files are checked with it")
 
     root = library.parent
     changed = [
@@ -89,7 +111,7 @@ def main(argv: list[str]) -> int:
         return real_rglob(self, pattern, *args, **kwargs)
 
     lean_source.mathlib_namespaces = lambda _root, _context=None: set(names)
-    lean_source.own_declaration_paths_parallel = lambda _sources, _context=None: {tuple(p) for p in owned}
+    lean_source.own_declaration_paths_parallel = lambda _sources, _context=None: set(owned)
     pathlib.Path.rglob = rglob
     # Without --context-cache: `main` would save only the entries this narrowed run used.
     forwarded, skip = [], False

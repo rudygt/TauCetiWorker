@@ -369,7 +369,70 @@ class TestFastVerify(unittest.TestCase):
         self.assertEqual((third.returncode, drop(third.stdout)), (1, drop(official.stdout)), third.stderr)
         self.assertEqual(entries(), context)
 
-    def test_the_dot_notation_driver_runs_only_when_ownership_is_unchanged(self) -> None:
+    def test_added_ownership_checks_only_the_changed_files_and_agrees_with_the_full_lint(self) -> None:
+        import tauceti_tools
+
+        SCRIPTS = Path(tauceti_tools.__file__).parent / "assets/scripts"
+        tmp = Path(tempfile.mkdtemp(prefix="test-fv-dot-added-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        files = {
+            "Mathlib/Foo.lean": "namespace Foo\nend Foo\n",
+            # Unchanged D has a grandfathered finding that A's new `TauCeti.Foo` takes away.
+            "D.lean": "module\nnamespace TauCeti\ntheorem Foo.qux (x : Foo) : True := trivial\nend TauCeti\n",
+            "A.lean": "module\n",
+        }
+        for path, text in files.items():
+            for tree in ("base/TauCeti", "TauCeti") if not path.startswith("Mathlib") else (".",):
+                target = tmp / tree / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text)
+        (tmp / "mods.txt").write_text("TauCeti.A\n")
+        (tmp / "baseline.txt").write_text('TauCeti/D.lean\t["TauCeti.Foo.qux"]\n')
+        common = [
+            *("--baseline", tmp / "baseline.txt", "--mathlib-root", tmp / "Mathlib", "--source-root", tmp / "TauCeti"),
+            *("--context-cache", tmp / "context.json", "--only-modules", tmp / "mods.txt"),
+        ]
+        run = lambda *cmd: subprocess.run([sys.executable, *map(str, cmd)], capture_output=True, text=True)
+        driver = ROOT / "leanmr/dot_notation_scoped.py"
+
+        def both(a_text: str, added: list[list[str]]):
+            (tmp / "TauCeti/A.lean").write_text(a_text)
+            full = run(SCRIPTS / "lint-dot-notation.py", *common, "--base-source-root", tmp / "base/TauCeti")
+            self.assertIn("alters which namespaces Tau Ceti owns; checking every file", full.stdout)
+            scoped = run(driver, SCRIPTS, tmp / "cache", "manifest", "base", json.dumps(added), "--",
+                         *common, "--base-source-root", tmp / "TauCeti")
+            self.assertIn("added ownership only removes findings elsewhere", scoped.stdout, scoped.stderr)
+            return full, scoped
+
+        # A finding in the changed file survives an unrelated new type.
+        full, scoped = both(
+            "module\nnamespace TauCeti\nstructure Baz : Type where\ntheorem Foo.bar (x : Foo) : True := trivial\nend TauCeti\n",
+            [["TauCeti", "Baz"]],
+        )
+        self.assertEqual((full.returncode, scoped.returncode), (1, 1), (full.stdout, full.stderr, scoped.stderr))
+        self.assertIn("TauCeti.Foo.bar", scoped.stdout)
+        # The current tree's ownership was computed, and not kept under the merge base's key.
+        self.assertEqual(list((tmp / "cache").glob("ownership-*.json")), [])
+
+        # The change's own type takes the finding away, here and in D.
+        a_owns_foo = ("module\nnamespace TauCeti\nstructure Foo : Type where\n"
+                      "theorem Foo.bar (x : Foo) : True := trivial\nend TauCeti\n")
+        full, scoped = both(a_owns_foo, [["TauCeti", "Foo"]])
+        self.assertEqual((full.returncode, scoped.returncode), (0, 0), (full.stdout, scoped.stdout))
+        self.assertIn("1 ratchetable", full.stdout)  # D's entry went: a full run's business, not a failure
+
+        # With the merge base's ownership cached, the unchanged D is not read at all.
+        (tmp / "TauCeti/A.lean").write_text("module\n")
+        warm = run(driver, SCRIPTS, tmp / "cache", "manifest", "base", "--", *common, "--base-source-root", tmp / "TauCeti")
+        self.assertEqual(warm.returncode, 0, warm.stdout + warm.stderr)
+        (tmp / "TauCeti/D.lean").chmod(0)
+        self.addCleanup((tmp / "TauCeti/D.lean").chmod, 0o644)
+        (tmp / "TauCeti/A.lean").write_text(a_owns_foo)
+        scoped = run(driver, SCRIPTS, tmp / "cache", "manifest", "base", json.dumps([["TauCeti", "Foo"]]), "--",
+                     *common, "--base-source-root", tmp / "TauCeti")
+        self.assertEqual(scoped.returncode, 0, scoped.stdout + scoped.stderr)
+
+    def test_the_dot_notation_driver_runs_unless_the_change_takes_ownership_away(self) -> None:
         from tauceti_tools import local_scope
         import tauceti_tools
 
@@ -395,12 +458,21 @@ class TestFastVerify(unittest.TestCase):
             cmd, tmp = fast_verify._dot_notation_command(ctx)
             if tmp is not None:
                 tmp.cleanup()
-            return Path(cmd[1]).name
+            added = json.loads(cmd[cmd.index("--") - 1]) if "--" in cmd else None
+            return Path(cmd[1]).name, added
 
-        self.assertEqual(command("module\npublic import TauCeti.A\ntheorem t : True := trivial\n"), "dot_notation_scoped.py")
         self.assertEqual(
-            command("module\nnamespace TauCeti\nstructure New : Type where\nend TauCeti\n"), "lint-dot-notation.py"
+            command("module\npublic import TauCeti.A\ntheorem t : True := trivial\n"), ("dot_notation_scoped.py", [])
         )
+        self.assertEqual(
+            command("module\nnamespace TauCeti\nstructure New : Type where\nend TauCeti\n"),
+            ("dot_notation_scoped.py", [["TauCeti", "New"]]),
+        )
+        # Ownership a change takes away can add findings in any file: the official script checks them all.
+        (root / "TauCeti/B.lean").write_text("module\nnamespace TauCeti\nstructure Old : Type where\nend TauCeti\n")
+        subprocess.run(["git", "-C", str(root), "commit", "-qam", "Old"], check=True)
+        head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(command("module\n"), ("lint-dot-notation.py", None))
 
     @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "Lean/Lake needed for native fixture")
     def test_real_lake_readonly_cache_unpacks_ltar_without_writing_private_cache(self) -> None:

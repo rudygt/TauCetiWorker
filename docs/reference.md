@@ -332,8 +332,9 @@ separate proxy are outside this accounting. The current science fleet runs on th
 The log rotates at 64 MiB and retains one previous file.
 
 When the state service fails (any reason except a coverage gap), the host records a two-minute
-fallback window in `state/github-shared/fallback.json`. A read-only direct `gh` command started in
-that window, including any quota waits it then makes, draws from a host-wide token bucket per
+fallback window in `state/github-shared/fallback.json`. A read-only `gh` command that replaces a
+service read which just failed, started in that window, including any quota waits it then makes,
+draws from a host-wide token bucket per
 account and quota bucket under `state/github-shared/fallback-pacing/`. It allows a burst of 20
 requests, then refills at `TAUCETI_GH_FALLBACK_SHARE` of the account's remaining quota, less 200
 kept for writes, spread over the time left before the reset. Concurrent readers reserve successive
@@ -341,8 +342,15 @@ refills instead of racing for one token; requests and GraphQL points beyond one 
 such as pagination, are debited after the command. While the remaining quota is within the 200
 kept back, readers wait for the reset without reserving. A caller that would fail fast on quota
 waits at most 60 seconds (never past `TAUCETI_GH_PROXY_WAIT`), optional reads not at all, then
-records a quota pause. Quota and cooldowns are checked again after each pacing wait. Writes,
-quota probes and reads served by the service are not paced.
+fails with `gh: fallback read pacing (...); Retry-After: N`, N at most 61 seconds. That is a local
+wait, never GitHub's hourly limit: `gh_run` retries the read in place a few times, and a stage that
+still gives up pauses for N seconds without charging the PR. Quota and cooldowns are checked again
+after each pacing wait. Writes, quota probes, reads served by the service, and reads that never
+asked it (fresh and direct checks, the review engine's and agents' own `gh` calls) are not paced.
+
+The worker also shares answers about its credential across the host for an hour: the review
+engine's plain `gh api user` (for a pinned, verified credential) and the OAuth scope check
+(`gh api --include user`). A reissued token is a new credential and asks again.
 
 A command is not sent while a quota bucket it spends is known to be exhausted. Commands other than
 `gh api` are classified in advance: `gh pr`, `gh issue` and `gh repo` spend GraphQL, `gh pr diff`
@@ -427,6 +435,8 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_EXTRA_ROADMAP_PROMPT` | _(unset)_ | Operator guidance for roadmap rounds, for `--extra-roadmap-prompt`. |
 | `TAUCETI_ROADMAP_EXTRA_IDENTITIES` | _(unset)_ | Comma-separated extra GitHub logins whose claimed intentions count as the worker's own. |
 | `TAUCETI_RESPECT_CLAIMS` | `true` | Whether roadmap workers avoid others' claimed intentions; `false` is the same as `--ignore-claims`. |
+| `TAUCETI_FORGEJO_CLAIM_REPO` | per content repository | Testing override (`owner/name`) for where native Forgejo leases, review and branch, live; read by TauCetiTools, so the review engine follows it too. By default leases on TauCetiProject/TauCeti pull requests live in TauCetiProject/tauceti-claims on the same Forgejo, and other content repositories lease in themselves; naming the content repository keeps leases there. Leases elsewhere do not exclude each other, so production leaves it unset. A malformed value, or a lease repository that cannot be read, makes leases unavailable rather than moving them. |
+| `TAUCETI_FORGE_LEASE_SLOTS` | `4` | Most lease attempts the host runs at once on a native forge (Forgejo), review and branch leases together; a review holds its slot only until the review engine reports the lease outcome, a branch lease only while it is being taken. Anything but a positive integer means the default. GitHub leases are not limited. See the README, "review lease" back-off. |
 | `TAUCETI_CLAIM_UNREACHABLE_WAIT_S` | `600` | Seconds a worker defers claimed work while its claim namespace is unreachable before running it unclaimed; `0` never waits. |
 | `TAUCETI_PR` | _(unset)_ | Comma-separated pull request numbers for `--pr`. |
 | `TAUCETI_QUOTA_CMD` | — | Default for `--quota-cmd`. |
@@ -478,6 +488,7 @@ Most variables are tuning knobs with sane defaults.
 | `TAUCETI_PROGRESS_GAP` | `28800` | Minimum gap between progress prose attempts (seconds; eight hours by default). Mechanical documentation retries do not spend this window. |
 | `TAUCETI_GH_MIN_BUDGET` | `200` | GitHub requests (REST core and GraphQL) the loop requires before launching a round; below it on either bucket, the loop waits for the hourly reset. A loop dedicated to `overlap-scan` requires only REST core. |
 | `TAUCETI_OVERLAP_BATCH_COMMITS` | `160` | First-parent Mathlib commits examined per overlap-scan conversation; `--overlap-batch-commits` overrides it. Calibrated with Codex `gpt-6.1-sol` at high effort. |
+| `TAUCETI_OVERLAP_RECLAIM_DAYS` | `5` | Days a contributor's `awaiting-author` overlap fix PR may go without a push before overlap-fix reclaims its issue with a new PR crediting it; `0` disables. See [Mathlib overlap maintenance](mathlib-overlaps.md). |
 | `TAUCETI_GH_PROXY_WAIT` | `900` | Maximum host child `gh` quota wait, capped at 900 seconds to preserve the round deadline. |
 | `TAUCETI_GH_FALLBACK_SHARE` | `0.5` | Fraction of the account's remaining GitHub quota per hour one host may spend on direct reads while the state service is unavailable. |
 | `TAUCETI_GH_RESET_JITTER` | `120` | Maximum random delay (seconds) added to a wait for a GitHub quota reset. |

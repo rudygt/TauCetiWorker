@@ -766,6 +766,44 @@ with each refused probe up to 1 hour. One worker at a time probes when it
 ends, and the first review the provider serves lifts it, so reviews resume
 by themselves after a refill. Deleting the file lifts the pause at once.
 
+When a review on Forgejo cannot take its Git lease (the engine exits 83 with
+"review source claim unavailable", typically a lease that timed out on an
+overloaded forge), the host likewise pauses that forge's reviews for every
+worker (`forge-lease-backoff/<forge host>.json` in the budget directory) and
+keeps doing other work, including GitHub reviews. The pause lasts 3 to 5
+minutes, doubling with each later timeout up to 15 minutes. When it runs out,
+one worker probes with the next lease while the others wait: the probe's lease
+lifts the pause for every worker, and its failure starts the pause again,
+doubled. A review launched after the pause began that takes its lease lifts it
+too, and an old or implausible record is ignored, so the pause always ends by
+itself. Deleting the file lifts it at once. Outside a pause the host runs at
+most `TAUCETI_FORGE_LEASE_SLOTS` (default 4) lease attempts on the forge at
+once (`forge-lease-backoff/<forge host>.slots.json`); a review holds its slot
+only until the engine reports its lease taken or refused, and a worker that
+finds every slot busy does other work meanwhile. A slot or probe whose process
+has exited, or that is older than 5 minutes, is free again. GitHub reviews
+never take a slot.
+
+Forgejo fix, rebase and other branch-writing rounds share the same record and
+slots, because their branch leases cross the same repository. A worker skips
+them while the forge is paused or every slot is busy, before any request to
+the forge, and otherwise holds a slot only while its branch lease is being
+taken. A branch lease that times out starts or doubles the pause and leaves a
+host hint, so the host's other workers skip that PR for 10 minutes instead of
+each trying it, as they already do after finding a PR held by a peer. A failed
+renewal of a held Forgejo lease is retried after 30 s, 60 s, 120 s and then
+every 240 s until one succeeds; GitHub renewals keep retrying every 30 s.
+GitHub branch leases never take a slot.
+
+Forgejo leases on TauCetiProject/TauCeti pull requests, review and branch, live in
+the small repository TauCetiProject/tauceti-claims rather than in TauCeti itself,
+so a lease push no longer receives TauCeti's whole ref advertisement. Until no
+client leases in TauCeti any more, taking a lease first reads the same key there
+and treats a live lease as held. A lease that cannot be placed (no push access,
+Actions enabled, the repository unreadable) is unavailable and logged as such,
+never taken in TauCeti instead. `TAUCETI_FORGEJO_CLAIM_REPO` overrides the
+repository for testing.
+
 Use `tauceti budget --json` for scripts. To recover a missing cost or correct a
 settlement, use `tauceti budget --reconcile INVOCATION --cost USD --note TEXT`;
 the correction is appended to history. A cold model runs one calibration

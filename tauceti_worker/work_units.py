@@ -17,10 +17,11 @@ import time
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from tauceti_tools.forge import ForgeError
 
-from . import peer_claims, provider_pause
+from . import forge_lease_backoff, peer_claims, provider_pause
 from .agents import (
     AuthoringProfile,
     BuildCacheUnavailable,
@@ -229,6 +230,19 @@ def _apply_build_affinity(w, sv, opts) -> None:
                 f"  {stage}: deferring {len(deferred)} PR(s) to the workers that built them "
                 f"(first refusal for {build_affinity.FIX_AFFINITY_GRACE_S // 60}m)"
             )
+
+
+def _native_forge() -> str | None:
+    """The host name of the native forge the round is working on, None on GitHub."""
+    from .worker_sources import current
+
+    source = current()
+    if source is None:
+        return None
+    try:
+        return urlsplit(source.repository.forge.url).hostname or None
+    except (AttributeError, TypeError, ValueError):
+        return None
 
 
 def _claim_scope(w) -> str:
@@ -949,6 +963,7 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
 
     stages = [stage for stage in round_stages(opts) if want(opts.only, stage)]
     review_pause = None  # the last pause state logged this round, so it is logged once
+    lease_backoff_logged = False  # likewise for a forge's review lease back-off
     for stage, c in cascade(
         sv,
         stages,
@@ -991,6 +1006,19 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             claim_collision = True
             declined.append((stage, c.pr))
             continue
+        if (stage == "review" or stage in BRANCH_LEASE_STAGES) and not opts.dry_run and (forge := _native_forge()):
+            # A lease timeout on this forge pauses its leases host-wide, a peer may be probing the
+            # forge after a pause, and the host runs only a few lease attempts on it at once
+            # (forge_lease_backoff). Reviews and branch-writing work both lease on the forge: skip
+            # them before the claim read and fresh PR reads below, which are themselves requests to
+            # the forge. Counted as a collision, so the round goes on to other work or a short nap.
+            held = forge_lease_backoff.blocked(forge)
+            if held:
+                if not lease_backoff_logged:
+                    log(f"  {stage}: {held}; selecting other work")
+                    lease_backoff_logged = True
+                claim_collision = True
+                continue
         if stage == "review" and not opts.dry_run and provider_pause.applies(opts.work_model):
             # Settle a host-wide pause before the claim read below: that read is a GitHub Git
             # request, and a paused host would otherwise make one per review candidate per round.
@@ -1040,7 +1068,9 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
             areas = [label[8:] for label in p.labels if label.startswith("roadmap/")] if p else []
             log(f"Global PR work: trying {stage} #{c.pr} ({', '.join(areas) or 'shared maintenance'})")
         collisions_before = getattr(getattr(w, "claims", None), "collisions", 0)
+        deferrals_before = getattr(getattr(w, "claims", None), "lease_deferrals", 0)
         w.review_claimed_by_peer = False
+        w.review_lease_deferred = False
         try:
             try:
                 rc = dispatch(stage, w, sv, c, opts)
@@ -1063,7 +1093,8 @@ def run_round(w: Worker, opts: RoundOpts, *, use_fleet_focus=True, prepared_surv
         if rc is None and not opts.dry_run and (collided or w.review_claimed_by_peer):
             # Spare every other worker on the host the fresh reads that found this collision.
             peer_claims.note(_claim_scope(w), stage, c.pr, c.head)
-        claim_collision |= collided
+        deferred = getattr(getattr(w, "claims", None), "lease_deferrals", 0) > deferrals_before
+        claim_collision |= collided or deferred or getattr(w, "review_lease_deferred", False)
         if rc is not None:
             return rc  # performed (or dry-run); else (None) claimed-elsewhere → try next candidate
         declined.append((stage, c.pr))
@@ -1136,6 +1167,9 @@ PROGRESS_GUARDED = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap"}
 # Stages whose agent edits the checkout. `review` and `progress` do not, and a bubble round works
 # inside the container, so the host checkout would say nothing about it either way.
 FILE_CHANGE_STAGES = {"rebase", "fix", "fix-ci", "bump", "lint-repair", "roadmap"}
+# Stages that take a branch lease on the PR's own repository before any agent runs. Roadmap
+# authoring leases in the shared GitHub claim namespace instead, on every source.
+BRANCH_LEASE_STAGES = FILE_CHANGE_STAGES - {"roadmap"}
 # Stages whose pushes the worker labels `self-tested` itself; automatic bumps use bump_attestation.
 SELF_TESTED_STAGES = {"rebase", "fix", "fix-ci", "lint-repair", "roadmap"}
 _MAX_CHANGED_FILES = 25
@@ -1716,9 +1750,15 @@ def _run_github_stage(stage, fn, w, sv, c, opts, bubble):
             w.counters.write(key, min(value, w.counters.read(key)))
         event = blocking_event_since(started) or {}
         retry_at = event.get("reset")
-        if isinstance(retry_at, (int, float)) and event.get("resource") not in ("secondary", "publication"):
+        if isinstance(retry_at, (int, float)) and event.get("resource") not in ("secondary", "publication", "fallback"):
             # Each worker paused on this account's quota sees the same reset; spread their retries.
             retry_at += reset_jitter()
+        if event.get("resource") == "fallback":
+            raise GitHubUnavailable(
+                f"{stage}: direct GitHub reads paced while the state service fails; retrying shortly, "
+                "not charged to the PR",
+                retry_at=retry_at,
+            )
         raise GitHubUnavailable(
             f"{stage}: GitHub API exhausted — waiting for reset, not charged to the PR", retry_at=retry_at
         )
@@ -2182,7 +2222,17 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
             if review_app.routes(repository, pr):
                 app_env = review_app.engine_overrides()
                 log(f"  review #{pr}: publishing as {app_env[review_app.LOGIN_ENV]}")
-            with review_workspace(w.cfg) as scratch:
+            forge = _native_forge()
+            ticket, why = forge_lease_backoff.admit(forge) if forge else (None, "")
+            if why:
+                # Every lease slot on this forge is busy, a peer is probing it, or its pause began
+                # since selection: like a pause seen at selection, other work comes first.
+                log(f"  review #{pr}: {why}; selecting other work")
+                w.review_lease_deferred = True
+                return None
+            if ticket and ticket.probe:
+                log(f"  review #{pr}: probing {forge} review leases after a host-wide pause")
+            with forge_lease_backoff.watching(ticket, logf), review_workspace(w.cfg) as scratch:
                 rc = run_to_logfile(
                     [
                         *runtime.command(),
@@ -2244,6 +2294,13 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
         if rc == REVIEW_PREPARATION_WAIT_EXIT:
             # A fetch/host outage is not a defect in the selected PR. Refresh
             # discovery on the next ordinary attempt, including a changed head.
+            forge = _native_forge()
+            if forge and forge_lease_backoff.claim_unavailable(logf):
+                pause = forge_lease_backoff.failed(forge, github_started)
+                if pause:
+                    log(
+                        f"  review #{pr}: {forge} review lease unavailable; host holds its {forge} reviews for {pause:.0f}s"
+                    )
             from .github_state import MAX_RETRY_AFTER
             from .state_repair import retry_key
 
@@ -2255,6 +2312,9 @@ def do_review(w: Worker, sv: Survey, c: Candidate, opts: RoundOpts, bubble: bool
         if rc == 0:
             # Both changed and unchanged success prove the review is published.
             w.counters.write(errkey, 0)
+            if forge := _native_forge():
+                # The engine takes its lease before any outcome it exits 0 on.
+                forge_lease_backoff.succeeded(forge, github_started)
             clear_review_failure(w.cfg.state, pr)
             try:
                 result = json.loads(result_file.read_text())
@@ -3676,6 +3736,15 @@ def _do_progress_inner(w, opts) -> int | None:
     receipt = publication.save(w.cfg, me(), PROGRESS_REF)
     shutil.rmtree(writing, ignore_errors=True)  # the receipted canonical bodies now retain the paid output
     receipt = publication.defer(w.cfg, receipt)
+    return _publish_written_progress(w, run_tool, roadmap_dir, work, receipt)
+
+
+def _publish_written_progress(w, run_tool, roadmap_dir, work, receipt):
+    # `apply` reads the live cursor from origin/main, last fetched before planning. Another operator's
+    # report for this window can land while the agent writes; fetching here makes `apply` stop rather
+    # than open a duplicate the gate refuses as a rewrite (TauCetiRoadmap#2974, after #2968).
+    if subprocess.run(["git", "-C", str(roadmap_dir), "fetch", "-q", "origin"]).returncode:
+        return _defer_progress_publication(w, receipt, f"temporary fetch failure in {roadmap_dir}")
     return _apply_prepared_progress(w, run_tool, roadmap_dir, work, receipt)
 
 

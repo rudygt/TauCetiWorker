@@ -62,7 +62,7 @@ REVIEW_PROVIDER_DOWN_EXIT = 3
 # not recognise and every report wedges. Bump this together with the two pins in
 # TauCetiRoadmap/.github/workflows/progress-*.yml.
 PROGRESS = os.environ.get("TAUCETI_PROGRESS_REPO", "TauCetiProject/TauCetiProgress")
-PROGRESS_REF = os.environ.get("TAUCETI_PROGRESS_REF", "ed95e5657fd1f781e717aedc7ef9e210e7c1b411")
+PROGRESS_REF = os.environ.get("TAUCETI_PROGRESS_REF", "ed07a894796dab44241ca799c147c51017f6c9cb")
 # A repaired tool gets a fresh error budget. Failures of an older pinned release must not
 # permanently suppress progress after an upgrade; the attempt gap still limits retries.
 # Keep the usual immutable SHA readable, and hash other refs so a branch name containing
@@ -220,6 +220,10 @@ OPEN_PR_MAX_PAGES = int(os.environ.get("TAUCETI_OPEN_PR_MAX_PAGES", "100"))  # r
 GH_TRANSIENT_TRIES = 3  # retries after a transient failure, then surface it
 
 GH_TRANSIENT_BASE = 5  # first transient-failure sleep, doubling per retry (5s, 10s, 20s)
+
+# The worker's own refusal of a read that replaces a failing state service (github_transport
+# FALLBACK_*). It carries a short Retry-After and must never read as GitHub's hourly limit.
+FALLBACK_PACING = "fallback read pacing"
 
 _GH_PRIMARY_RE = re.compile(r"(?:API )?rate limit exceeded|rate limit.*exceeded", re.I)
 

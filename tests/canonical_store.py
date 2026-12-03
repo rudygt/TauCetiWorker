@@ -233,6 +233,48 @@ class Canonical(unittest.TestCase):
         self.assertFalse((objects / name).exists())
         self.assertFalse(olean.exists())
 
+    def test_a_converged_tree_is_trusted_from_the_linked_cache(self):
+        checkout = self.checkout("w", "TauCeti.A", "TauCeti.B")
+        outputs = len(paths(checkout))
+        self.relink(checkout)  # publishes
+        second = self.relink(checkout)  # verifies every output against its sidecar, then caches it
+        self.assertEqual((second["in_place"], second.get("in_place_cached", 0)), (outputs, 0))
+        third = self.relink(checkout)
+        self.assertEqual((third["in_place"], third["in_place_cached"]), (outputs, outputs))
+        self.assertIn("walk", third["phases"])
+        line = canonical._phases(
+            {"phases": {"walk": 1.94, "in_place_check": 0.42, "sha256": 12.3, "setup": 0.01},
+             "in_place_cached": 91909, "sha256_bytes": 3 << 29}
+        )
+        self.assertEqual(line, " [walk 1.9s, in-place 0.4s (91909 cached), sha256 12.3s/1.50 GiB]")
+
+    def _cached(self, checkout):
+        self.relink(checkout)
+        self.relink(checkout)
+        self.assertEqual(self.relink(checkout)["in_place_cached"], len(paths(checkout)))
+
+    def test_the_linked_cache_never_hides_an_in_place_write(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        self._cached(checkout)
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "A.olean")
+        os.chmod(olean, 0o644)
+        olean.write_bytes(b"x" * olean.stat().st_size)  # Writes the shared inode through the checkout.
+        os.utime(olean, (time.time() - 60,) * 2)
+        report = self.relink(checkout)
+        self.assertEqual(report["integrity_failures"], [name])
+        self.assertFalse(olean.exists())
+
+    def test_the_linked_cache_notices_an_object_removed_from_the_store(self):
+        checkout = self.checkout("w", "TauCeti.A")
+        self._cached(checkout)
+        olean, name = next((p, n) for p, n in paths(checkout) if p.name == "A.olean")
+        store = canonical.store(self.pool)
+        (store / "objects" / name).unlink()  # A purge, or another pass, dropped the object.
+        canonical.sidecar(store, name).unlink()
+        report = self.relink(checkout)
+        self.assertEqual(report.get("published_local"), 1)
+        self.assertEqual((store / "objects" / name).stat().st_ino, olean.stat().st_ino)
+
     def test_unverifiable_outputs_are_removed_not_kept_private(self):
         checkout = self.checkout("w", "TauCeti.A")
         target = checkout / ".lake/build/lib/lean/TauCeti/A.ilean"

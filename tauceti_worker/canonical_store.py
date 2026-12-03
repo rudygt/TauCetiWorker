@@ -176,6 +176,15 @@ def fingerprint(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
+def linked(info):
+    """What a verified in-place output must still show for a later pass to trust it unread.
+
+    `st_ctime_ns` and `st_nlink` move whenever anything writes, chmods, links or unlinks the
+    inode, so a canonical object that was evicted or replaced under its name changes them too.
+    """
+    return [info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink]
+
+
 def recorded(directory, name, info):
     """True if the sidecar still describes this inode: the cheap check before any shortcut."""
     row = read_json(sidecar(directory, name))
@@ -680,11 +689,21 @@ class Pass:
         self.suspects_checked = set()  # Suspect names whose private alias this pass re-examined.
         self.published = set()  # Names this pass gave an object: their private aliases converge too.
         self.rejected = rejected(self.pool)  # Snapshots earlier passes proved wrong.
-        for name in ("objects", "meta", "locks", "uses", "cursors", "hashes"):
+        for name in ("objects", "meta", "locks", "uses", "cursors", "hashes", "linked"):
             (self.directory / name).mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def count(self, key, amount=1):
         self.report[key] = self.report.get(key, 0) + amount
+
+    @contextlib.contextmanager
+    def timed(self, phase):
+        """Add the block's wall time to `report["phases"][phase]`."""
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            phases = self.report.setdefault("phases", {})
+            phases[phase] = phases.get(phase, 0.0) + time.monotonic() - started
 
     def stopped(self):
         if self.stop is not None and self.stop():
@@ -703,7 +722,9 @@ class Pass:
     def sha(self, path, info):
         key = fingerprint(info)
         if key not in self.shas:
-            self.shas[key] = digest(path, self.deadline)
+            with self.timed("sha256"):
+                self.shas[key] = digest(path, self.deadline)
+            self.count("sha256_bytes", info.st_size)
         return self.shas[key]
 
     def helper(self):
@@ -722,8 +743,9 @@ class Pass:
         if not items or self.expired() or self.helper() is None:
             return
         try:
-            with tempfile.TemporaryDirectory(dir=self.directory, prefix="hash-") as tmp:
+            with self.timed("lake_hash"), tempfile.TemporaryDirectory(dir=self.directory, prefix="hash-") as tmp:
                 computed = expanded_cache.hashes(self.program, [p for p, _, _ in items], Path(tmp))
+            self.count("lake_hashed", len(items))
         except (OSError, subprocess.SubprocessError, ValueError) as error:
             log(f"canonical store: Lake hashing failed; deferring ({error})")
             return
@@ -1035,33 +1057,52 @@ def relink(
 
 def _relink(work, build, sweep_private, delete_setup, limit):
     report = work.report
-    modules, setups = outputs(build, work.stopped)
+    with work.timed("walk"):
+        modules, setups = outputs(build, work.stopped)
+    key = hashlib.sha256(str(work.checkout.resolve()).encode()).hexdigest()[:16]
+    # Outputs an earlier pass verified in place, by name: one that still shows the same inode,
+    # size, mtime, ctime and link count is the object it was then, so it skips the object's stat
+    # and sidecar read. Any change to the inode (a write, a chmod, a link added or removed, the
+    # object evicted or replaced) moves ctime or nlink, and the full check runs again.
+    linked_path = work.directory / "linked" / (key + ".json")
+    trusted = read_json(linked_path)
+    verified = {}
     by_name = {}
     found = 0
-    for trace, pairs in modules.items():
-        if work.stopped():
-            raise Stopped
-        for path, name in pairs:
-            found += 1
-            work.trace_of[path] = trace
-            try:
-                info = path.lstat()
-                if not stat.S_ISREG(info.st_mode):
-                    continue
-                # Shortcut only while the sidecar still describes this exact inode.
-                if (work.objects / name).stat().st_ino == info.st_ino and recorded(work.directory, name, info):
-                    work.count("in_place")
-                    continue
-            except FileNotFoundError:
-                pass
-            by_name.setdefault(name, []).append(path)
+    with work.timed("in_place_check"):
+        for trace, pairs in modules.items():
+            if work.stopped():
+                raise Stopped
+            for path, name in pairs:
+                found += 1
+                work.trace_of[path] = trace
+                try:
+                    info = path.lstat()
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    seen = linked(info)
+                    if trusted.get(name) == seen:
+                        work.count("in_place")
+                        work.count("in_place_cached")
+                        verified[name] = seen
+                        continue
+                    # Shortcut only while the sidecar still describes this exact inode.
+                    if (work.objects / name).stat().st_ino == info.st_ino and recorded(work.directory, name, info):
+                        work.count("in_place")
+                        verified[name] = seen
+                        continue
+                except FileNotFoundError:
+                    pass
+                by_name.setdefault(name, []).append(path)
+    with contextlib.suppress(OSError):
+        expanded_cache.atomic_json(linked_path, verified)
     report["outputs"] = found
-    key = hashlib.sha256(str(work.checkout.resolve()).encode()).hexdigest()[:16]
     cursor_path = work.directory / "cursors" / (key + ".json")
     cursor = read_json(cursor_path)
     # Names an interrupted pass found bad but had not yet re-examined in the private store.
     work.suspect.update(name for name in cursor.get("suspect") or () if isinstance(name, str))
     private_names = set()
+    private_started = time.monotonic()
     if sweep_private and work.private is not None and work.private.is_dir():
         for index, entry in enumerate(os.scandir(work.private)):
             if index % 4096 == 0 and work.stopped():
@@ -1091,6 +1132,7 @@ def _relink(work, build, sweep_private, delete_setup, limit):
             with contextlib.suppress(FileNotFoundError):
                 if (work.private / name).lstat().st_ino != (work.objects / name).stat().st_ino:
                     private_names.add(name)
+    report.setdefault("phases", {})["private_scan"] = time.monotonic() - private_started
     # One work item per file, so a name with many copies is bounded like many names.
     items = sorted(
         [(name, str(path), False) for name, paths in by_name.items() for path in paths]
@@ -1118,6 +1160,7 @@ def _relink(work, build, sweep_private, delete_setup, limit):
     per_file = None
     # Every pass finishes at least one file, so even an exhausted budget makes progress.
     work.deadline = max(deadline, time.monotonic() + (3 * GRACE if retry is not None else GRACE))
+    converge_started = time.monotonic()
     try:
         offset = 0
         while offset < len(order):
@@ -1208,6 +1251,7 @@ def _relink(work, build, sweep_private, delete_setup, limit):
     except TimeoutError:
         pass
     finally:
+        report.setdefault("phases", {})["converge"] = time.monotonic() - converge_started
         with contextlib.suppress(OSError):
             expanded_cache.atomic_json(
                 hashes_path,
@@ -1232,6 +1276,7 @@ def _relink(work, build, sweep_private, delete_setup, limit):
     else:
         cursor_path.unlink(missing_ok=True)
     if delete_setup and complete:
+        setup_started = time.monotonic()
         removed = 0
         for path in setups:
             with contextlib.suppress(FileNotFoundError):
@@ -1240,6 +1285,7 @@ def _relink(work, build, sweep_private, delete_setup, limit):
                     report["setup_bytes"] = report.get("setup_bytes", 0) + info.st_blocks * 512
                     removed += 1
         report["setup_removed"] = removed
+        report["phases"]["setup"] = time.monotonic() - setup_started
     used = sorted({name for pairs in modules.values() for _, name in pairs})
     lease = work.directory / "uses" / (key + ".list")
     with tempfile.NamedTemporaryFile("w", dir=lease.parent, delete=False) as out:
@@ -1441,6 +1487,33 @@ def between_rounds(checkout, lake, env, *, stop=None):
     )
 
 
+def _phases(report):
+    """` [walk 1.9s, in-place 0.4s (91909 cached), sha256 12.3s/1.2 GiB, ...]` for the log line."""
+    phases = report.get("phases") or {}
+    parts = []
+    for key, label in (
+        ("walk", "walk"),
+        ("in_place_check", "in-place"),
+        ("private_scan", "private scan"),
+        ("converge", "converge"),
+        ("lake_hash", "lake hash"),
+        ("sha256", "sha256"),
+        ("setup", "setup"),
+    ):
+        seconds = phases.get(key)
+        if seconds is None or seconds < 0.05:
+            continue
+        text = f"{label} {seconds:.1f}s"
+        if key == "in_place_check" and report.get("in_place_cached"):
+            text += f" ({report['in_place_cached']} cached)"
+        if key == "sha256" and report.get("sha256_bytes"):
+            text += f"/{report['sha256_bytes'] / 2**30:.2f} GiB"
+        if key == "lake_hash" and report.get("lake_hashed"):
+            text += f"/{report['lake_hashed']} files"
+        parts.append(text)
+    return f" [{', '.join(parts)}]" if parts else ""
+
+
 def _logged(phase, run):
     try:
         report = run()
@@ -1458,6 +1531,7 @@ def _logged(phase, run):
         f"{report.get('setup_removed', 0)} setup files removed"
         f"{', stopped for the next round' if report.get('stopped') else ''}"
         f"{', incomplete' if report.get('incomplete') else ''}; {report.get('seconds', 0):.1f}s"
+        f"{_phases(report)}"
     )
     if report.get("integrity_failures"):
         log(f"canonical store ({phase}): INTEGRITY FAILURES evicted: {report['integrity_failures'][:10]}")

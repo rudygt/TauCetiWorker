@@ -160,7 +160,9 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         proc = subprocess.Popen(
             [*view, *serve],
             cwd=cwd,
-            env={**env, "PYTHONPATH": str(src),
+            # The agent must not act on leanboost's `leanboost-session native` hint: Mathlib is the
+            # shared read-only build, and its native code comes from leanmr/native_mathlib.py.
+            env={**env, "PYTHONPATH": str(src), "LEANBOOST_NATIVE_HINT": "0",
                  **({"LEANBOOST_NATIVE_PRELOAD": preload} if (preload := native_preload(env)) else {})},
             stdin=subprocess.DEVNULL,
             stdout=output,

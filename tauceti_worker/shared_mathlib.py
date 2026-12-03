@@ -1315,6 +1315,80 @@ def ready_entry(entry, key, spec):
     return True
 
 
+def _is_lint_style_artifact(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    return name.startswith("lint-style") or ".c.o" in name
+
+
+def _is_mutable_meta(rel: str) -> bool:
+    return rel.endswith((".trace", ".hash", ".rsp"))
+
+
+def _seed_lint_style_extra(P: Path, key: str, pkg: str, upper: Path) -> None:
+    """Hard-link cached `lint-style` executable and its `.c.o` objects into this round's overlay upper."""
+    src_root = P / "extras" / key / pkg
+    if not src_root.is_dir():
+        return
+    with contextlib.suppress(OSError):
+        for root, _, files in os.walk(src_root):
+            for fname in files:
+                src = Path(root) / fname
+                if src.is_symlink():
+                    continue
+                rel = src.relative_to(src_root).as_posix()
+                dst = upper / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if dst.exists():
+                    continue
+                if _is_mutable_meta(rel):
+                    shutil.copy2(src, dst)
+                else:
+                    os.link(src, dst)
+
+
+def _harvest_lint_style_extra(P: Path, key: str, entry: Path, generation: Path, packages) -> None:
+    """Cache `lint-style` + its `.c.o` objects built in an overlay upper once per Mathlib entry key."""
+    if (entry / "build/mathlib/bin/lint-style").is_file():
+        return
+    if not (generation / "mathlib/upper/bin/lint-style").is_file():
+        return
+    dst_root = P / "extras" / key
+    if (dst_root / "mathlib/bin/lint-style").is_file():
+        return
+    with contextlib.suppress(OSError):
+        dst_root.parent.mkdir(parents=True, exist_ok=True)
+        stage = dst_root.parent / f".stage-{uuid.uuid4().hex}"
+        stage.mkdir(parents=True, exist_ok=True)
+        try:
+            for pkg in packages:
+                upper = generation / pkg / "upper"
+                if not upper.is_dir():
+                    continue
+                for root, _, files in os.walk(upper):
+                    for fname in files:
+                        src = Path(root) / fname
+                        if src.is_symlink() or not src.is_file():
+                            continue
+                        rel = src.relative_to(upper).as_posix()
+                        if not _is_lint_style_artifact(rel):
+                            continue
+                        dst = stage / pkg / rel
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.link(src, dst)
+                        except OSError:
+                            shutil.copy2(src, dst)
+            if (stage / "mathlib/bin/lint-style").is_file():
+                try:
+                    os.replace(stage, dst_root)
+                except OSError:
+                    shutil.rmtree(stage, ignore_errors=True)
+            else:
+                shutil.rmtree(stage, ignore_errors=True)
+        except Exception:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
 def writable_directories(lower, upper):
     """Give the round's private source upper a writable copy of every lower directory.
 
@@ -1826,6 +1900,8 @@ def view(cwd, env, logdir, fetch):
                 for part in ("source-upper", "source-work", "upper", "work"):
                     (generation / name / part).mkdir(parents=True)
                 writable_directories(source / name, generation / name / "source-upper")
+                if not (entry / "build/mathlib/bin/lint-style").is_file():
+                    _seed_lint_style_extra(P, key, name, generation / name / "upper")
                 # The package's source first: Lake writes `.hash` files beside input files (such as
                 # ProofWidgets' widget/package-lock.json), so the round gets a private upper over
                 # the immutable tree. Then its build, mounted inside that view.
@@ -1912,6 +1988,8 @@ def view(cwd, env, logdir, fetch):
             raise
         finally:
             stack.close()
+            if generation is not None and entry is not None:
+                _harvest_lint_style_extra(P, key, entry, generation, closure)
             record_result(
                 env,
                 None,

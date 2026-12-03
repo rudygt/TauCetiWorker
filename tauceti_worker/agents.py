@@ -2151,7 +2151,7 @@ def prepare_host_build_caches(cwd: Path, env: dict, logdir: Path, *, report=None
         cwd,
         env,
         report=report,
-        mode=env.get("TAUCETI_EXPAND", "background"),
+        mode=env.get("TAUCETI_EXPAND") or ("on-demand" if env.get("TAUCETI_LEANMR") == "1" else "background"),
         refetch=lambda warm: _cache_fetch(
             [
                 *prefix,

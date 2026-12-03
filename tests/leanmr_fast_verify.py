@@ -173,6 +173,149 @@ class TestFastVerify(unittest.TestCase):
         for _, env in calls:
             self.assertNotIn("LAKE_ARTIFACT_CACHE", env)
 
+    def _git_project(self) -> Path:
+        tmp = Path(tempfile.mkdtemp(prefix="test-fv-deleted-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        git = lambda *a: subprocess.run(["git", "-C", str(tmp), *a], check=True, capture_output=True)
+        git("init", "-q", "-b", "main")
+        git("config", "user.email", "test@example.invalid")
+        git("config", "user.name", "test")
+        (tmp / "TauCeti").mkdir()
+        (tmp / "lean-toolchain").write_text("leanprover/lean4:v4.37.0\n")
+        (tmp / "TauCeti/A.lean").write_text("module\n")
+        (tmp / "TauCeti/B.lean").write_text("module\npublic import TauCeti.A\n")
+        git("add", "-A")
+        git("commit", "-qm", "base")
+        return tmp
+
+    def test_a_rename_stays_scoped_and_names_the_deleted_module(self) -> None:
+        from tauceti_tools import local_scope
+
+        official = SimpleNamespace(scope=local_scope.scope)
+        root = self._git_project()
+        (root / "TauCeti/A").mkdir()
+        subprocess.run(["git", "-C", str(root), "mv", "TauCeti/A.lean", "TauCeti/A/Basic.lean"], check=True)
+        official_scope = local_scope.scope(root, "main", "ordinary")
+        self.assertEqual((official_scope["mode"], official_scope["reason"]), ("full", "deleted module: TauCeti/A.lean"))
+        selected = fast_verify.allow_deletions(official, root, official_scope)
+        self.assertEqual(selected["mode"], "scoped")
+        self.assertEqual(selected["deleted"], ["TauCeti.A"])
+        self.assertEqual(selected["modules"], ["TauCeti.A.Basic"])
+        self.assertIn("deleted: TauCeti/A.lean", selected["reason"])
+
+        # A pin change still needs the full check, deletion or not.
+        (root / "lean-toolchain").write_text("leanprover/lean4:v4.38.0\n")
+        pinned = local_scope.scope(root, "main", "ordinary")
+        self.assertEqual(fast_verify.allow_deletions(official, root, pinned)["mode"], "full")
+
+    def _deletion_ctx(self, tmp: Path, modules: list[str], edges: dict) -> "fast_verify.Context":
+        ctx = fast_verify.Context(
+            root=tmp,
+            policy="ordinary",
+            selected={
+                "modules": modules,
+                "deleted": ["TauCeti.A"],
+                "changed": ["TauCeti/A.lean", *(f"TauCeti/{m.split('.')[-1]}.lean" for m in modules)],
+                "merge_base": "deadbeef",
+            },
+            official=SimpleNamespace(LEAN_ROOT="TauCeti"),
+            env={},
+            work=tmp,
+        )
+        ctx.__dict__["base_paths"] = frozenset(f"TauCeti/{m.split('.')[-1]}.lean" for m in edges)
+        ctx.__dict__["base_graph_edges"] = edges
+        return ctx
+
+    def test_a_deleted_modules_importers_are_built_and_audited(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="test-fv-deleted-waves-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        # A is deleted (renamed to N). B imports A publicly and was updated to import N;
+        # E still imports A privately and was not touched, so its build must run (and fail).
+        # C imports B privately, D imports C publicly; X is unrelated. A itself imported Y, which
+        # changed: A must not come back as an importer of Y.
+        edges = {
+            "TauCeti.A": [["TauCeti.Y"], [], []],
+            "TauCeti.B": [["TauCeti.A"], [], []],
+            "TauCeti.C": [[], ["TauCeti.B"], []],
+            "TauCeti.D": [["TauCeti.C"], [], []],
+            "TauCeti.E": [[], ["TauCeti.A"], []],
+            "TauCeti.X": [[], [], []],
+            "TauCeti.Y": [[], [], []],
+        }
+        ctx = self._deletion_ctx(tmp, ["TauCeti.B", "TauCeti.N", "TauCeti.Y"], edges)
+        (tmp / "TauCeti").mkdir()
+        (tmp / "TauCeti/N.lean").write_text("module\n")
+        (tmp / "TauCeti/Y.lean").write_text("module\n")
+        (tmp / "TauCeti/B.lean").write_text("module\npublic import TauCeti.N\n")
+        self.assertEqual(ctx.deleted_importers, ["TauCeti.B", "TauCeti.E"])
+        self.assertNotIn("TauCeti.A", ctx.affected_modules)
+        self.assertEqual(
+            ctx.affected_modules, ["TauCeti.B", "TauCeti.C", "TauCeti.D", "TauCeti.E", "TauCeti.N", "TauCeti.Y"]
+        )
+
+        # The import-header audit covers E, which still names the deleted module.
+        scripts = tmp / "scripts"
+        scripts.mkdir()
+        (scripts / "ImportHeaders.lean").write_text("\ndef main : IO Unit := do\n  pure ()\n")
+        audited: list[str] = []
+        ctx.official.SCRIPTS = scripts
+        ctx.official.run = lambda *args, env=None: audited.extend(Path(env["LEANMR_CHANGED_SOURCES"]).read_text().split())
+        fast_verify.check_imports(ctx)
+        self.assertEqual(
+            [Path(path).relative_to(tmp).as_posix() for path in audited],
+            ["TauCeti/B.lean", "TauCeti/E.lean", "TauCeti/N.lean", "TauCeti/Y.lean"],
+        )
+
+        calls: list[list[str]] = []
+        with patch.object(fast_verify.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(cmd)):
+            fast_verify.build(ctx)
+        waves = [[a.lstrip("+") for a in cmd if a.startswith("+")] for cmd in calls]
+        self.assertEqual(waves[0], ["TauCeti.B", "TauCeti.N", "TauCeti.Y"])
+        self.assertIn("TauCeti.E", {m for wave in waves for m in wave})
+        self.assertTrue(all(wave for wave in waves), "an empty target list builds the whole library")
+        self.assertNotIn("TauCeti.A", {m for wave in waves for m in wave})
+        self.assertNotIn("TauCeti.X", {m for wave in waves for m in wave})
+
+    def test_a_pure_deletion_builds_only_the_importers(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="test-fv-pure-deletion-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        edges = {
+            "TauCeti.A": [[], [], []],
+            "TauCeti.E": [[], ["TauCeti.A"], []],
+            "TauCeti.F": [["TauCeti.E"], [], []],
+            "TauCeti.X": [[], [], []],
+        }
+        ctx = self._deletion_ctx(tmp, [], edges)
+        calls: list[list[str]] = []
+        with patch.object(fast_verify.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(cmd)):
+            fast_verify.build(ctx)
+        self.assertTrue(calls)
+        for cmd in calls:
+            self.assertTrue([a for a in cmd if a.startswith("+")], f"whole-library build: {cmd}")
+        built = {a.lstrip("+") for cmd in calls for a in cmd if a.startswith("+")}
+        self.assertIn("TauCeti.E", built)
+        self.assertNotIn("TauCeti.X", built)
+
+    def test_a_full_build_that_would_fill_the_disk_is_refused(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="test-fv-space-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for name in ("A", "B", "C", "D"):
+            (tmp / "TauCeti").mkdir(exist_ok=True)
+            (tmp / f"TauCeti/{name}.lean").write_text("module\n")
+        (tmp / "TauCeti.lean").write_text("module\n")
+        built = tmp / ".lake/build/lib/lean/TauCeti"
+        built.mkdir(parents=True)
+        (built / "A.olean").write_bytes(b"")
+        per = fast_verify.UNPACKED_MODULE_BYTES
+        need = 4 * per + fast_verify.FULL_BUILD_RESERVE_BYTES  # B, C, D and the root module
+        usage = lambda free: patch.object(fast_verify.shutil, "disk_usage", return_value=SimpleNamespace(free=free))
+        with usage(need - 1):
+            with self.assertRaisesRegex(OSError, "unpack 4 modules"):
+                fast_verify.require_space_for_full_build(tmp, "TauCeti", {})
+            fast_verify.require_space_for_full_build(tmp, "TauCeti", {"LEANMR_VERIFY_SPACE_CHECK": "0"})
+        with usage(need):
+            fast_verify.require_space_for_full_build(tmp, "TauCeti", {})
+
     @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "Lean/Lake needed for native fixture")
     def test_real_lake_readonly_cache_unpacks_ltar_without_writing_private_cache(self) -> None:
         prefix = Path(subprocess.check_output(["lean", "--print-prefix"], text=True).strip())

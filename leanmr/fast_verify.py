@@ -194,6 +194,17 @@ class Context:
     def modules(self) -> list[str]:
         return self.selected["modules"]
 
+    @property
+    def deleted(self) -> list[str]:
+        """Library modules the change deletes, the old end of a rename included."""
+        return self.selected.get("deleted", [])
+
+    @cached_property
+    def deleted_importers(self) -> list[str]:
+        """Surviving modules that imported a deleted module at the merge base."""
+        gone = set(self.deleted)
+        return sorted(m for m, imports in self.base_graph.items() if m not in gone and gone.intersection(imports))
+
     def git(self, *args: str) -> bytes:
         return self.official.git(self.root, *args)
 
@@ -298,6 +309,8 @@ class Context:
     def current_importers(self) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, list[str]]]:
         """Reverse import maps `(prop_imp, priv_imp, all_imp)` reflecting the current working tree."""
         graph = dict(self.base_graph_edges)
+        for module in self.deleted:
+            graph.pop(module, None)
         for module in self.modules:
             is_mod, edges = file_import_edges(self.root / module_path(module))
             graph[module] = self.classify_edges(is_mod, edges)
@@ -316,9 +329,9 @@ class Context:
 
     @cached_property
     def affected_modules(self) -> list[str]:
-        """The changed modules and every module that imports one of them, transitively."""
+        """The changed modules and every module that imports one of them or a deleted one, transitively."""
         prop_imp, priv_imp, _ = self.current_importers
-        affected = set(self.modules)
+        affected = set(self.modules) | set(self.deleted)
         queue = deque(affected)
         while queue:
             cur = queue.popleft()
@@ -326,7 +339,7 @@ class Context:
                 if importer not in affected:
                     affected.add(importer)
                     queue.append(importer)
-        return sorted(affected)
+        return sorted(affected - set(self.deleted))
 
 
 SCOPED_HEADER_MAIN = """
@@ -352,9 +365,10 @@ def check_imports(ctx: Context) -> None:
     """check-imports.py on the full inventory, with its header driver auditing only the changed sources.
 
     The driver judges each source by its own text and the inventory's module names. An unchanged
-    source has its merge-base text, and a scoped change deletes no module, so the names are a
-    superset of the base's: an unchanged source passes as it passed on the base. The driver is
-    the official one with a `main` that skips those sources, so `problems` itself is not copied.
+    source has its merge-base text, and the inventory only loses the modules the change deletes,
+    so an unchanged source passes as it passed on the base unless it imported one of those: such
+    sources are audited too. The driver is the official one with a `main` that skips the rest, so
+    `problems` itself is not copied.
     """
     official = ctx.official.SCRIPTS / "ImportHeaders.lean"
     text = official.read_text()
@@ -365,7 +379,8 @@ def check_imports(ctx: Context) -> None:
     driver = ctx.work / "ImportHeadersScoped.lean"
     driver.write_text(renamed + SCOPED_HEADER_MAIN)
     listing = ctx.work / "changed-sources.txt"
-    listing.write_text("".join(str(ctx.root / module_path(module)) + "\n" for module in ctx.modules))
+    audited = sorted({*ctx.modules, *ctx.deleted_importers})
+    listing.write_text("".join(str(ctx.root / module_path(module)) + "\n" for module in audited))
     env = {**os.environ, "LEANMR_CHANGED_SOURCES": str(listing)}
     ctx.official.run("check-imports.py", "--root", ctx.root, "--driver", driver, env=env)
 
@@ -531,6 +546,8 @@ def build(ctx: Context) -> None:
         ctx.build_scope = len(affected)
         ctx.build_waves = 1
         targets = ["+" + module for module in affected] if len(affected) <= MAX_TARGETS else []
+        if not targets:
+            require_space_for_full_build(ctx.root, ctx.library, build_env)
         subprocess.run(["lake", "build", "--iofail", *targets], env=build_env, check=True)
         return
 
@@ -543,7 +560,8 @@ def build(ctx: Context) -> None:
         targets = ["+" + module for module in modules]
         subprocess.run(["lake", "build", "--iofail", *targets], env=build_env, check=True)
 
-    # Wave 0: build only the PR's changed modules first.
+    # Wave 0: build only the PR's changed modules first. With no changed module (a pure deletion)
+    # there is nothing to build here, and an empty target list would make Lake build everything.
     wave0 = sorted(ctx.modules)
     pre_ci: dict[str, tuple[tuple, tuple]] = {}
     for mod in wave0:
@@ -551,8 +569,9 @@ def build(ctx: Context) -> None:
             is_ci, pub_sig, full_sig = _trace_signatures(ctx.root, mod, ci_hashes)
             if is_ci and pub_sig is not None and full_sig is not None:
                 pre_ci[mod] = (pub_sig, full_sig)
-    run_lake(wave0)
-    waves += 1
+    if wave0:
+        run_lake(wave0)
+        waves += 1
     already.update(wave0)
 
     changed_pub: set[str] = set()
@@ -568,6 +587,9 @@ def build(ctx: Context) -> None:
             changed_pub.add(mod)
         if prev is None or full_sig != prev[1]:
             changed_full.add(mod)
+    # A deleted module's importers all change: they must now import something else, or fail.
+    changed_pub.update(ctx.deleted)
+    changed_full.update(ctx.deleted)
 
     # Downstream waves: expand public/meta/all closure + 1 plain-private boundary hop, stopping
     # whenever boundary modules hit CI cache or keep byte-identical public interfaces.
@@ -577,6 +599,7 @@ def build(ctx: Context) -> None:
         if not wave:
             break
         if len(already) + len(wave) > MAX_TARGETS:
+            require_space_for_full_build(ctx.root, ctx.library, build_env)
             subprocess.run(["lake", "build", "--iofail"], env=build_env, check=True)
             waves += 1
             ctx.build_scope = len(affected)
@@ -678,7 +701,7 @@ def _style_captured(ctx: Context, procs: list[subprocess.Popen], lock: threading
 def _dot_notation_args(ctx: Context) -> tuple[list, tempfile.TemporaryDirectory | None]:
     """Build `lint-dot-notation.py` arguments, using the current tree as base when ownership is unchanged."""
     lean_source = load_script(ctx.official.SCRIPTS, "lean_source.py")
-    paths = [module_path(module) for module in ctx.modules]
+    paths = [module_path(module) for module in (*ctx.modules, *ctx.deleted)]  # deletions change ownership too
 
     def owned(directory: Path):
         texts = {Path(p): (directory / p).read_text(errors="ignore") for p in paths if (directory / p).is_file()}
@@ -855,6 +878,67 @@ def verify(ctx: Context) -> int:
     return code
 
 
+def allow_deletions(official, root: Path, selected: dict) -> dict:
+    """The official scope, kept scoped when its only reason for a full check is a deleted module.
+
+    The official check verifies a deletion (the old end of a rename included) with the
+    whole-library build, which unpacks every module's CI archive: about 37 GB on 2026-12-03. A
+    deletion can only break the modules that imported it, and those are on the merge-base import
+    graph: they join the build scope and the import-header audit, and any that still names the
+    deleted module fails there. CI still runs the full checks.
+    """
+    if selected["mode"] != "full" or selected["policy"] != "ordinary":
+        return selected
+    rules = sys.modules[official.scope.__module__]  # the PINS and MODULE that produced `selected`
+    deleted = []
+    for name in selected["changed"]:
+        if name in rules.PINS:
+            return selected
+        if name.endswith(".lean"):
+            if not rules.MODULE.fullmatch(name):
+                return selected
+            if not (root / name).is_file():
+                deleted.append(name)
+    if not deleted:
+        return selected
+    return {
+        **selected,
+        "mode": "scoped",
+        "reason": f"against {selected['merge_base']}; deleted: {', '.join(deleted)}",
+        "deleted": [module_name(name) for name in deleted],
+    }
+
+
+# Unpacked CI outputs of one TauCeti module average 0.7 MiB (37 GB for 53k modules on 2026-12-03).
+UNPACKED_MODULE_BYTES = 768 * 1024
+FULL_BUILD_RESERVE_BYTES = 4 << 30
+
+
+def require_space_for_full_build(root: Path, library: str, env: dict) -> None:
+    """Refuse a whole-library build that would fill the disk.
+
+    Lake unpacks every module's CI archive into `.lake/build`; a cold checkout needs tens of GB.
+    Only modules without a `.olean` there still need space. `LEANMR_VERIFY_SPACE_CHECK=0` skips
+    the check.
+    """
+    if env.get("LEANMR_VERIFY_SPACE_CHECK", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    built = root / ".lake/build/lib/lean"
+    sources = [*(root / library).rglob("*.lean"), root / (library + ".lean")]
+    missing = sum(
+        1 for source in sources
+        if source.is_file() and not (built / source.relative_to(root)).with_suffix(".olean").exists()
+    )
+    need = missing * UNPACKED_MODULE_BYTES + FULL_BUILD_RESERVE_BYTES
+    free = shutil.disk_usage(root).free
+    if free < need:
+        raise OSError(
+            f"the full-library build would unpack {missing} modules, about {need / 2**30:.1f} GiB with "
+            f"headroom, but only {free / 2**30:.1f} GiB is free; not starting it. CI runs the full build "
+            "on the PR. Free space, or set LEANMR_VERIFY_SPACE_CHECK=0 to build anyway."
+        )
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase")
@@ -870,12 +954,19 @@ def main(argv: list[str]) -> int:
         official = import_shared("local_checks.py", "tauceti_local_checks")
         root = Path(os.environ.get("TAUCETI_PROJECT_ROOT") or checkout_root()).resolve()
         os.chdir(root)
-        selected = official.scope(root, args.base or official.local_main(root), args.policy)
+        selected = allow_deletions(official, root, official.scope(root, args.base or official.local_main(root), args.policy))
     except Exception:
         selected = {"mode": "unknown"}  # the official check reports the problem with its own exit code
     if selected["mode"] != "scoped":
         if official is not None:
             shutil.rmtree(official.SCRIPTS, ignore_errors=True)
+        if selected["mode"] == "full":
+            try:
+                require_space_for_full_build(root, official.LEAN_ROOT.replace(".", "/"), os.environ)
+            except OSError as error:
+                print(f"scope: full: {selected['reason']}", flush=True)
+                print(f"leanmr-verify: {error}", file=sys.stderr, flush=True)
+                return 75
         run_official(argv)
     try:
         print(f"scope: {selected['mode']}: {selected['reason']}", flush=True)

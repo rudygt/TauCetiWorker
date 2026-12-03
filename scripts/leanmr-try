@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Try a tactic in place of the one at a line, without editing the file, in the round's LeanMR session.
+"""Try a tactic in place of the one at a line, without editing the file, in the round's session.
 
 usage: leanmr-try FILE.lean LINE 'TACTIC' [COL]
 
@@ -14,7 +14,7 @@ import pwd
 import sys
 from pathlib import Path
 
-LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanmr/src")
+LEANBOOST_SRC = Path(os.environ.get("LEANBOOST_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanboost/src")
 TIMEOUT = float(os.environ.get("LEANMR_TRY_TIMEOUT", "60"))
 
 
@@ -27,18 +27,18 @@ def main(argv: list[str]) -> int:
         print(f"leanmr-try: no such file: {argv[0]}", file=sys.stderr)
         return 2
     sessions = os.environ.get("LEANMR_SESSION_DIR")
-    if not sessions or not (LEANMR_SRC / "leanmr" / "file_session.py").is_file():
-        print("leanmr-try: no live LeanMR session in this round", file=sys.stderr)
+    if not sessions or not (LEANBOOST_SRC / "leanboost" / "session.py").is_file():
+        print("leanmr-try: no live session in this round", file=sys.stderr)
         return 2
-    sys.path.insert(0, str(LEANMR_SRC))
-    from leanmr.file_session import session_rpc
+    sys.path.insert(0, str(LEANBOOST_SRC))
+    from leanboost.session import session_rpc
 
     req = {"op": "try", "file_path": str(file), "line": int(argv[1]), "tactic": argv[2],
            "col": int(argv[3]) if len(argv) == 4 else None, "timeout": TIMEOUT}
     try:
         res = session_rpc(Path(sessions), req, TIMEOUT + 300)
     except (OSError, ValueError) as exc:
-        print(f"leanmr-try: LeanMR session unavailable ({exc})", file=sys.stderr)
+        print(f"leanmr-try: session unavailable ({exc})", file=sys.stderr)
         return 2
     rel = res.get("rel_path") or argv[0]
     for d in res.get("diagnostics") or []:

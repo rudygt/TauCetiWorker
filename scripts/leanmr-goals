@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Show the proof goals at a tactic line, from the round's warm LeanMR session.
+"""Show the proof goals at a tactic line, from the round's warm session.
 
 usage: leanmr-goals FILE.lean LINE [COL]
 
@@ -13,7 +13,7 @@ import pwd
 import sys
 from pathlib import Path
 
-LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanmr/src")
+LEANBOOST_SRC = Path(os.environ.get("LEANBOOST_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanboost/src")
 TIMEOUT = float(os.environ.get("LEANMR_GOALS_TIMEOUT", "300"))
 
 
@@ -34,18 +34,18 @@ def main(argv: list[str]) -> int:
         print(f"leanmr-goals: no such file: {argv[0]}", file=sys.stderr)
         return 2
     sessions = os.environ.get("LEANMR_SESSION_DIR")
-    if not sessions or not (LEANMR_SRC / "leanmr" / "file_session.py").is_file():
-        print("leanmr-goals: no live LeanMR session in this round", file=sys.stderr)
+    if not sessions or not (LEANBOOST_SRC / "leanboost" / "session.py").is_file():
+        print("leanmr-goals: no live session in this round", file=sys.stderr)
         return 2
-    sys.path.insert(0, str(LEANMR_SRC))
-    from leanmr.file_session import session_rpc
+    sys.path.insert(0, str(LEANBOOST_SRC))
+    from leanboost.session import session_rpc
 
     req = {"op": "goals", "file_path": str(file), "line": int(argv[1]),
            "col": int(argv[2]) if len(argv) == 3 else None, "timeout": TIMEOUT}
     try:
         res = session_rpc(Path(sessions), req, TIMEOUT + 60)
     except (OSError, ValueError) as exc:
-        print(f"leanmr-goals: LeanMR session unavailable ({exc})", file=sys.stderr)
+        print(f"leanmr-goals: session unavailable ({exc})", file=sys.stderr)
         return 2
     rel = res.get("rel_path") or argv[0]
     if not res.get("ok"):

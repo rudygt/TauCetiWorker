@@ -1,61 +1,97 @@
 #!/usr/bin/env python3
-"""scripts/leanmr-check: applies Lean's own fixes, keeps them only when the re-check adds nothing,
-and names close declarations for an unknown identifier. The session is a scripted stand-in."""
+"""scripts/leanmr-check over leanboost's `check`: applies Lean's own fixes, keeps them only when the
+re-check adds nothing, names close declarations for an unknown identifier, and falls back to
+`lake build` when the round has no session or the session cannot check a file. The daemon is a
+scripted stand-in on the session socket; leanboost's own client code runs unchanged."""
 
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
-import textwrap
+import threading
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or Path.home() / "repos/misc/leanmr/src")
+LEANBOOST_SRC = Path(os.environ.get("LEANBOOST_SRC") or Path.home() / "repos/misc/leanboost/src")
 
-# A stand-in for the session: diagnostics computed from the file's text, the way Lean reports them.
-FAKE_SESSION = textwrap.dedent('''
-    import json, os
-    from pathlib import Path
 
-    def session_rpc(sessions, req, timeout):
-        text = Path(req["file_path"]).read_text(encoding="utf-8")
-        log = Path(sessions) / "calls"
-        log.write_text(log.read_text() + "check\\n" if log.exists() else "check\\n")
-        diags = []
-        for n, line in enumerate(text.splitlines(), 1):
-            for name in ("Nat.mul_one", "Nat.zero_add"):
-                if name in line and "simp only" in line:
-                    c = line.index(name)
-                    diags.append(dict(line=n, col=c, end_line=n, end_col=c + len(name), severity="error",
-                                      message=f"This simp argument is unused:\\n  {name}\\n\\nHint: Omit it."))
-            if "continuous_subtype_val" in line:
-                c = line.index("continuous_subtype_val")
-                diags.append(dict(line=n, col=c, end_line=n, end_col=c + 22, severity="error",
-                                  message="Unknown identifier `continuous_subtype_val`"))
-            if os.environ.get("FAKE_BREAKS") and "simp only [Nat.add_zero]" in line:
-                diags.append(dict(line=n, col=2, end_line=n, end_col=6, severity="error", message="unsolved goals"))
-        return {"ok": not diags, "diagnostics": diags}
-''')
+def diagnostics(text: str, breaks: bool) -> list[dict]:
+    """The diagnostics Lean reports for the test file, computed from its text."""
+    diags = []
+    for n, line in enumerate(text.splitlines(), 1):
+        for name in ("Nat.mul_one", "Nat.zero_add"):
+            if name in line and "simp only" in line:
+                c = line.index(name)
+                diags.append(dict(line=n, col=c, end_line=n, end_col=c + len(name), severity="error",
+                                  message=f"This simp argument is unused:\n  {name}\n\nHint: Omit it."))
+        if "continuous_subtype_val" in line:
+            c = line.index("continuous_subtype_val")
+            diags.append(dict(line=n, col=c, end_line=n, end_col=c + 22, severity="error",
+                              message="Unknown identifier `continuous_subtype_val`"))
+        if breaks and "simp only [Nat.add_zero]" in line:
+            diags.append(dict(line=n, col=2, end_line=n, end_col=6, severity="error", message="unsolved goals"))
+    return diags
+
+
+class FakeDaemon:
+    """Answers `ping` and `check` on `<sessions>/session.sock` the way the session daemon does."""
+
+    def __init__(self, sessions: Path) -> None:
+        self.breaks = self.unchecked = False
+        self.checks = 0
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.bind(str(sessions / "session.sock"))
+        self.server.listen()
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            with conn:
+                req = json.loads(conn.makefile("rb").readline())
+                if req["op"] == "ping":
+                    res = {"ok": True}
+                elif self.unchecked:
+                    res = {"ok": False, "error": "worker crashed"}
+                else:
+                    self.checks += 1
+                    diags = diagnostics(Path(req["file_path"]).read_text(encoding="utf-8"), self.breaks)
+                    res = {"ok": not diags, "diagnostics": diags}
+                conn.sendall(json.dumps(res).encode() + b"\n")
+
+    def close(self) -> None:
+        # close() alone leaves a socket blocked in accept() listening; shutdown() wakes it.
+        try:
+            self.server.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.server.close()
 
 
 class TestLeanmrCheckWrapper(unittest.TestCase):
     def setUp(self) -> None:
-        if not (LEANMR_SRC / "leanmr" / "autofix.py").is_file():
-            self.skipTest("LeanMR source with autofix.py needed")
+        if not (LEANBOOST_SRC / "leanboost" / "check.py").is_file():
+            self.skipTest("leanboost source with check.py needed (LEANBOOST_SRC)")
         self.tmp = Path(tempfile.mkdtemp(prefix="test-leanmr-check-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        src = self.tmp / "src" / "leanmr"
-        src.mkdir(parents=True)
-        (src / "__init__.py").write_text("")
-        (src / "file_session.py").write_text(FAKE_SESSION)
-        shutil.copy(LEANMR_SRC / "leanmr" / "autofix.py", src / "autofix.py")
         (self.tmp / "sessions").mkdir()
+        self.daemon = FakeDaemon(self.tmp / "sessions")
+        self.addCleanup(self.daemon.close)
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "lake").write_text('#!/bin/sh\necho "lake $*" >> "$LAKE_LOG"\n')
+        (bin_dir / "lake").chmod(0o755)
         db = self.tmp / "store.sqlite"
         conn = sqlite3.connect(db)
         conn.execute("CREATE TABLE catalog (decl_name TEXT, module TEXT, source_pkg TEXT, kind TEXT)")
@@ -71,10 +107,16 @@ class TestLeanmrCheckWrapper(unittest.TestCase):
         self.file.write_text(self.original, encoding="utf-8")
 
     def run_check(self, *args, **env):
-        environ = dict(os.environ, LEANMR_SRC=str(self.tmp / "src"), LEANMR_SESSION_DIR=str(self.tmp / "sessions"),
-                       LEANMR_ROOT=str(self.tmp), LEANMR_LEMMA_DB=str(self.tmp / "store.sqlite"), **env)
+        environ = dict(os.environ, LEANBOOST_SRC=str(LEANBOOST_SRC), LEANMR_SESSION_DIR=str(self.tmp / "sessions"),
+                       LEANMR_ROOT=str(self.tmp), LEANMR_LEMMA_DB=str(self.tmp / "store.sqlite"),
+                       PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}", LAKE_LOG=str(self.tmp / "lake.log"),
+                       **env)
         return subprocess.run([sys.executable, ROOT / "scripts/leanmr-check", *args, str(self.file)],
                               capture_output=True, text=True, env=environ, cwd=self.tmp)
+
+    def lake_calls(self) -> list[str]:
+        log = self.tmp / "lake.log"
+        return log.read_text().splitlines() if log.exists() else []
 
     def test_fixes_are_applied_and_reported_and_unknown_names_get_suggestions(self) -> None:
         out = self.run_check()
@@ -84,9 +126,11 @@ class TestLeanmrCheckWrapper(unittest.TestCase):
         self.assertNotIn("simp argument is unused", out.stdout)  # the report is the re-check's
         self.assertIn("did you mean `continuous_subtypeVal` (Mathlib.Topology.Constructions)", out.stdout)
         self.assertIn("1 error(s), 0 warning(s)", out.stdout)
+        self.assertEqual(self.lake_calls(), [])
 
     def test_fixes_that_change_other_diagnostics_are_undone(self) -> None:
-        out = self.run_check(FAKE_BREAKS="1")
+        self.daemon.breaks = True
+        out = self.run_check()
         self.assertEqual(self.file.read_text(encoding="utf-8"), self.original)
         self.assertIn("suggested edits were not kept", out.stdout)
         self.assertIn("This simp argument is unused", out.stdout)
@@ -97,6 +141,21 @@ class TestLeanmrCheckWrapper(unittest.TestCase):
             self.assertEqual(self.file.read_text(encoding="utf-8"), self.original)
             self.assertIn("This simp argument is unused", out.stdout)
             self.assertEqual(out.returncode, 1)
+
+    def test_a_file_the_session_cannot_check_is_built_with_lake(self) -> None:
+        self.daemon.unchecked = True
+        out = self.run_check("--no-fix")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("the round's session could not check these files; running lake build Fix", out.stdout)
+        self.assertEqual(self.lake_calls(), ["lake build Fix"])
+
+    def test_without_a_live_session_it_builds_with_lake(self) -> None:
+        self.daemon.close()
+        out = self.run_check()
+        self.assertIn("could not check these files; running lake build Fix", out.stdout)
+        self.assertIn("no running session", out.stderr)
+        self.assertEqual(self.lake_calls(), ["lake build Fix"])
+        self.assertEqual(self.daemon.checks, 0)
 
 
 if __name__ == "__main__":

@@ -69,11 +69,11 @@ class LeanMRSessionMount(unittest.TestCase):
             self.skipTest(reason)
         self.root = Path(tempfile.mkdtemp(prefix="test-leanmr-session-"))
         self.addCleanup(self._cleanup)
-        for name in ("lower", "upper", "work", "target", "pool", "logs", "state", "src/leanmr"):
+        for name in ("lower", "upper", "work", "target", "pool", "logs", "state", "src/leanboost"):
             (self.root / name).mkdir(parents=True)
         (self.root / "lower/base").write_text("base\n")
-        (self.root / "src/leanmr/__init__.py").write_text("")
-        (self.root / "src/leanmr/file_session.py").write_text(STUB_DAEMON)
+        (self.root / "src/leanboost/__init__.py").write_text("")
+        (self.root / "src/leanboost/session.py").write_text(STUB_DAEMON)
         self.view = view_command(
             [(self.root / "lower", self.root / "upper", self.root / "work", self.root / "target")],
             self.root / "pool",
@@ -81,7 +81,7 @@ class LeanMRSessionMount(unittest.TestCase):
         self.env = {
             **os.environ,
             "TAUCETI_LEANMR": "1",
-            "LEANMR_SRC": str(self.root / "src"),
+            "LEANBOOST_SRC": str(self.root / "src"),
             "TAUCETI_VERIFY_STATE": str(self.root / "state"),
         }
         self.logs = []

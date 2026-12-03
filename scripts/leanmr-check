@@ -1,34 +1,33 @@
 #!/usr/bin/env python3
-"""Re-check edited Lean files against the round's warm LeanMR session.
+"""Re-check edited Lean files against the round's warm session (leanboost).
 
 usage: leanmr-check [--no-fix] FILE.lean [FILE.lean ...]
 
-Prints `file:line:col: severity: message` for every diagnostic and exits 1 when any error or
-warning remains (TauCeti builds with warningAsError). The session elaborates a file again only
-from its first edited command, or only the edited proof when its statement is unchanged. Without a
-live session, or when the session cannot check a file, it runs `lake build` on those modules.
+Runs `leanboost-session check` in the round's session: prints `file:line:col: severity: message` for
+every diagnostic and exits 1 when an error remains. The session applies the project's `leanOptions`,
+so TauCeti's `warningAsError` reports warnings as errors, as the build does. The session elaborates a
+file again only from its first edited command, or only the edited proof when its statement is
+unchanged. Without a live session, or when the session cannot check a file, it runs `lake build` on
+those modules.
 
 Edits Lean spells out itself are applied to the file and re-checked: unused simp arguments,
 deprecated names with their stated replacement, and character-diff hints such as `letI` → `let`.
 They are kept only if no new diagnostic appears, and each is reported (`--no-fix` or
 LEANMR_CHECK_FIX=0 turns this off). An unknown identifier or constant gets the closest Mathlib and
-TauCeti theorem names from the lemma store.
+TauCeti theorem names from the machine-wide lemma store.
 """
 
 import os
 import pwd
 import subprocess
 import sys
-import time
 from pathlib import Path
 
-LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanmr/src")
-TIMEOUT = float(os.environ.get("LEANMR_CHECK_TIMEOUT", "600"))
-LEMMA_DB = Path(
-    os.environ.get("LEANMR_LEMMA_DB")
-    or Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/share/leanmr/lemma-store/store.sqlite"
-)
-MAX_SUGGESTED = 4
+HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+LEANBOOST_SRC = Path(os.environ.get("LEANBOOST_SRC") or HOME / "repos/misc/leanboost/src")
+TIMEOUT = os.environ.get("LEANMR_CHECK_TIMEOUT", "600")
+LEMMA_DB = os.environ.get("LEANMR_LEMMA_DB") or str(HOME / ".local/share/leanmr/lemma-store/store.sqlite")
+UNCHECKED = 3  # `leanboost-session check`: no running session, or it could not check a file at all
 
 
 def relative(root: Path, file: Path) -> str:
@@ -44,72 +43,6 @@ def fallback(root: Path, files: list[Path], why: str) -> int:
     return subprocess.call(["lake", "build", *modules], cwd=root)
 
 
-def check(sessions: Path, file: Path) -> dict:
-    from leanmr.file_session import session_rpc
-
-    try:
-        return session_rpc(sessions, {"op": "check", "file_path": str(file.resolve()), "timeout": TIMEOUT}, TIMEOUT + 60)
-    except (OSError, ValueError) as exc:
-        return {"error": f"session unavailable ({exc})"}
-
-
-def autofixed(sessions: Path, file: Path, rel: str, res: dict) -> tuple[dict, list[str]]:
-    """Apply the edits Lean's diagnostics spell out; keep them only if the re-check adds nothing."""
-    from leanmr import autofix
-
-    raw = file.read_bytes()
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return res, []
-    edits = autofix.plan(text, res["diagnostics"])
-    if not edits:
-        return res, []
-    file.write_bytes(autofix.apply(text, edits).encode("utf-8"))
-    again = check(sessions, file)
-    fixed = autofix.fixed_messages(res["diagnostics"], text, edits)
-    if "diagnostics" in again and autofix.no_new_diagnostics(res["diagnostics"], fixed, again["diagnostics"]):
-        notes = [f"leanmr-check: {rel}: fixed: {e.what}" for e in edits]
-        notes.append(f"leanmr-check: {rel} was edited on disk by these fixes; re-read it before editing those lines")
-        return again, notes
-    file.write_bytes(raw)
-    return res, [f"leanmr-check: {rel}: Lean's suggested edits were not kept (the re-check changed other diagnostics)"]
-
-
-def suggestions(diagnostics: list[dict], cache: dict) -> dict[int, str]:
-    """For each unknown-name diagnostic (by index), the closest catalog names, as one line."""
-    if not LEMMA_DB.is_file():
-        return {}
-    import sqlite3
-
-    from leanmr import autofix
-
-    out: dict[int, str] = {}
-    conn = None
-    for i, d in enumerate(diagnostics):
-        m = autofix.UNKNOWN_NAME.search(str(d.get("message", "")))
-        if not m or (m.group(1) not in cache and len(cache) >= MAX_SUGGESTED):
-            continue
-        name = m.group(1)
-        if name not in cache:
-            try:
-                conn = conn or sqlite3.connect(f"file:{LEMMA_DB}?mode=ro", uri=True)
-                cache[name] = autofix.similar_names(conn, name)
-            except sqlite3.Error:
-                cache[name] = []
-        rows = cache[name]
-        if rows and rows[0][0] == name:
-            out[i] = (
-                f"  leanmr: `{name}` is declared in `{rows[0][1]}`; check that this file imports it "
-                "(`public import` if a public declaration needs it)"
-            )
-        elif rows:
-            out[i] = "  leanmr: did you mean " + ", ".join(f"`{n}` ({mod})" for n, mod, _ in rows)
-    if conn is not None:
-        conn.close()
-    return out
-
-
 def main(argv: list[str]) -> int:
     if not argv or any(a in ("-h", "--help") for a in argv):
         print(__doc__.strip())
@@ -123,41 +56,15 @@ def main(argv: list[str]) -> int:
         print(f"leanmr-check: no such file: {', '.join(missing)}", file=sys.stderr)
         return 2
     sessions = os.environ.get("LEANMR_SESSION_DIR")
-    if not sessions or not (LEANMR_SRC / "leanmr" / "file_session.py").is_file():
-        return fallback(root, files, "no live LeanMR session")
-    sys.path.insert(0, str(LEANMR_SRC))
-    has_autofix = (LEANMR_SRC / "leanmr" / "autofix.py").is_file()
-    suggested: dict = {}
-
-    failed = False
-    for i, file in enumerate(files):
-        rel = relative(root, file)
-        started = time.monotonic()
-        res = check(Path(sessions), file)
-        notes: list[str] = []
-        if fix and has_autofix and res.get("diagnostics") and res.get("status") != "timeout":
-            res, notes = autofixed(Path(sessions), file, rel, res)
-        elapsed = time.monotonic() - started
-        if res.get("status") == "timeout":
-            print(f"leanmr-check: {rel}: timed out after {TIMEOUT:.0f}s", file=sys.stderr)
-            failed = True
-            continue
-        if "diagnostics" not in res:
-            rc = fallback(root, files[i:], f"LeanMR could not check {rel}: {str(res.get('error'))[:300]}")
-            return rc or (1 if failed else 0)
-        counts = {"error": 0, "warning": 0}
-        hints = suggestions(res["diagnostics"], suggested) if has_autofix else {}
-        for j, d in enumerate(res["diagnostics"]):
-            print(f"{rel}:{d['line']}:{d['col']}: {d['severity']}: {d['message']}")
-            if j in hints:
-                print(hints[j])
-            if d["severity"] in counts:
-                counts[d["severity"]] += 1
-        for note in notes:
-            print(note)
-        print(f"leanmr-check: {rel}: {counts['error']} error(s), {counts['warning']} warning(s) in {elapsed:.2f}s")
-        failed |= counts["error"] > 0 or counts["warning"] > 0
-    return 1 if failed else 0
+    if not sessions or not (LEANBOOST_SRC / "leanboost" / "check.py").is_file():
+        return fallback(root, files, "no live session")
+    env = {**os.environ, "PYTHONPATH": str(LEANBOOST_SRC), "LEANBOOST_LEMMA_DB": LEMMA_DB}
+    command = [sys.executable, "-m", "leanboost.session", "check", "--session-dir", sessions, "--root", str(root),
+               "--timeout", TIMEOUT, "--no-start", "--fix" if fix else "--no-fix", *map(str, files)]
+    rc = subprocess.call(command, env=env, cwd=root)
+    if rc == UNCHECKED:
+        return fallback(root, files, "the round's session could not check these files")
+    return rc
 
 
 if __name__ == "__main__":

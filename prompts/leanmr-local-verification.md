@@ -10,7 +10,7 @@ long as that proof. Warnings count as failures because TauCeti builds with `warn
 spells out itself (unused simp arguments, deprecated names with their replacement, `Try this` character
 diffs), keeps them only if the re-check adds no diagnostic, and prints a `fixed:` line for each: re-read
 those lines before you edit near them. For an unknown identifier or constant it prints the closest
-Mathlib and Tau Ceti theorem names (`leanmr: did you mean ...`).
+Mathlib and Tau Ceti theorem names (`did you mean ...`).
 Without a live session it falls back to `lake build` on the same modules. When you change a
 statement, name or instance other modules use, run `lake build` on that module first, then check
 the modules that import it (`grep -rl "import TauCeti.Topology.CompactOpen" TauCeti`).

@@ -1,6 +1,6 @@
-"""The round's LeanMR session for the agent's checks, goals and tactic trials (TAUCETI_LEANMR=1).
+"""The round's Lean session for the agent's checks, goals and tactic trials (TAUCETI_LEANMR=1).
 
-One LeanMR session daemon per round (`leanmr.file_session serve`), started inside the shared-Mathlib
+One leanboost session daemon per round (`leanboost.session serve`), started inside the shared-Mathlib
 view, keeps a warm Lean process per import header with a checkpoint after every command of each
 file it has checked. The agent runs in the daemon's mount namespace rather than a second mount of
 the view. `leanmr-check` then elaborates a file only from its first edited command, or only the
@@ -38,8 +38,30 @@ def enabled(env) -> bool:
     return env.get(ENABLE) == "1"
 
 
+def _login_home() -> Path:
+    return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
 def leanmr_src(env=os.environ) -> Path:
-    return Path(env.get("LEANMR_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanmr/src")
+    """LeanMR's source: its machine-wide lemma store (`leanmr-lookup`, the round's harvest)."""
+    return Path(env.get("LEANMR_SRC") or _login_home() / "repos/misc/leanmr/src")
+
+
+def leanboost_src(env=os.environ) -> Path:
+    """leanboost's source: the session daemon and `leanmr-check`/`-goals`/`-try` behind it."""
+    return Path(env.get("LEANBOOST_SRC") or _login_home() / "repos/misc/leanboost/src")
+
+
+def native_preload(env) -> str | None:
+    """The native Mathlib libraries built for this view's Mathlib (`leanmr/native_mathlib.py`), as
+    `tauceti-lean` preloads them; leanboost only finds a `lake build Mathlib:shared` on its own."""
+    key = env.get("TAUCETI_SHARED_MATHLIB_KEY")
+    if not key or env.get("LEANMR_NO_NATIVE") == "1" or env.get("LEANBOOST_NATIVE_PRELOAD"):
+        return None
+    try:
+        return (_login_home() / ".cache/leanmr/native" / key / "preload.txt").read_text().strip() or None
+    except OSError:
+        return None
 
 
 def _fresh_session_dir(state: Path) -> Path:
@@ -116,7 +138,7 @@ def _stop(proc: subprocess.Popen, sessions: Path) -> None:
 
 @contextlib.contextmanager
 def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
-    """Own the round's LeanMR session for the agent's lifetime; yields ``agent_prefix()``, the
+    """Own the round's session for the agent's lifetime; yields ``agent_prefix()``, the
     prefix each agent launch runs under.
 
     The daemon runs under the view prefix so its Lean processes see the shared Mathlib build. The
@@ -126,19 +148,20 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
     lives, the agent mounts the view itself. The daemon is stopped before the caller's round-end
     relink, which needs a quiescent checkout."""
     view = list(prefix or [])
-    src = leanmr_src(env)
-    if not (enabled(env) and view and (src / "leanmr" / "file_session.py").is_file()):
+    src = leanboost_src(env)
+    if not (enabled(env) and view and (src / "leanboost" / "session.py").is_file()):
         yield lambda: view
         return
     sessions = _fresh_session_dir(Path(env["TAUCETI_VERIFY_STATE"]))
     daemon_log = logdir / "leanmr-session.log"
-    serve = [sys.executable, "-m", "leanmr.file_session", "serve",
+    serve = [sys.executable, "-m", "leanboost.session", "serve",
              "--session-dir", str(sessions), "--root", str(cwd), "--idle", "0"]
     with daemon_log.open("wb") as output:
         proc = subprocess.Popen(
             [*view, *serve],
             cwd=cwd,
-            env={**env, "PYTHONPATH": str(src)},
+            env={**env, "PYTHONPATH": str(src),
+                 **({"LEANBOOST_NATIVE_PRELOAD": preload} if (preload := native_preload(env)) else {})},
             stdin=subprocess.DEVNULL,
             stdout=output,
             stderr=subprocess.STDOUT,
@@ -165,7 +188,7 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
                 namespace = os.readlink(f"/proc/{inside}/ns/mnt")
         if not namespace:
             reason = "has no mount namespace the agent can join" if ready else "did not start"
-            log(f"leanmr: LeanMR session {reason}; agents fall back to lake build (see {daemon_log})")
+            log(f"leanmr: session {reason}; agents fall back to lake build (see {daemon_log})")
             leave()
             yield lambda: view
             return
@@ -175,12 +198,12 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
             with contextlib.suppress(OSError):
                 if proc.poll() is None and os.readlink(f"/proc/{inside}/ns/mnt") == namespace:
                     return joined
-            log(f"leanmr: LeanMR session exited; the agent mounts the view itself (see {daemon_log})")
+            log(f"leanmr: session exited; the agent mounts the view itself (see {daemon_log})")
             leave()
             return view
 
         env.update({SESSION: str(sessions), ROOT: str(cwd)})
-        log(f"leanmr: LeanMR session ready ({sessions}); the agent joins its mount namespace")
+        log(f"leanmr: session ready ({sessions}); the agent joins its mount namespace")
         yield agent_prefix
     finally:
         leave()

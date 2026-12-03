@@ -23,6 +23,9 @@ import tempfile
 import time
 from pathlib import Path
 
+from leanmr import native_mathlib
+
+from . import shared_mathlib
 from .shared_mathlib import lease_fds
 
 ENABLE = "TAUCETI_LEANMR"
@@ -52,16 +55,31 @@ def leanboost_src(env=os.environ) -> Path:
     return Path(env.get("LEANBOOST_SRC") or _login_home() / "repos/misc/leanboost/src")
 
 
-def native_preload(env) -> str | None:
-    """The native Mathlib libraries built for this view's Mathlib (`leanmr/native_mathlib.py`), as
-    `tauceti-lean` preloads them; leanboost only finds a `lake build Mathlib:shared` on its own."""
+def native(env, log=print) -> str | None:
+    """The preload list of native Mathlib built for this round's Mathlib (`leanmr/native_mathlib.py`).
+    Without one, a detached low-priority build starts, for later rounds; this round runs interpreted.
+    leanboost on its own only finds a `lake build Mathlib:shared`."""
     key = env.get("TAUCETI_SHARED_MATHLIB_KEY")
     if not key or env.get("LEANMR_NO_NATIVE") == "1" or env.get("LEANBOOST_NATIVE_PRELOAD"):
         return None
-    try:
-        return (_login_home() / ".cache/leanmr/native" / key / "preload.txt").read_text().strip() or None
-    except OSError:
-        return None
+    if preload := native_mathlib.preload(key, env):
+        log(f"leanmr: native Mathlib loaded ({key[:12]})")
+        return preload
+    where = native_mathlib.build_log(key, env)
+    status = native_mathlib.state(key, env)
+    if status == "missing":
+        try:
+            native_mathlib.start_background(key, shared_mathlib.layout(shared_mathlib.root(env)), env)
+            status = f"is being built in the background ({where})"
+        except OSError as error:
+            status = f"could not start building ({error})"
+    elif status == "building":
+        status = f"is being built by an earlier round ({where})"
+    else:
+        hours = native_mathlib.RETRY_SECONDS // 3600
+        status = f"failed to build (see {where}); a round retries {hours} h after the failure"
+    log(f"leanmr: no native Mathlib for {key[:12]} yet: it {status}; this round runs interpreted")
+    return None
 
 
 def _fresh_session_dir(state: Path) -> Path:
@@ -154,16 +172,31 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         return
     sessions = _fresh_session_dir(Path(env["TAUCETI_VERIFY_STATE"]))
     daemon_log = logdir / "leanmr-session.log"
-    serve = [sys.executable, "-m", "leanboost.session", "serve",
-             "--session-dir", str(sessions), "--root", str(cwd), "--idle", "0"]
+    preload = native(env, log)
+    serve = [
+        sys.executable,
+        "-m",
+        "leanboost.session",
+        "serve",
+        "--session-dir",
+        str(sessions),
+        "--root",
+        str(cwd),
+        "--idle",
+        "0",
+    ]
     with daemon_log.open("wb") as output:
         proc = subprocess.Popen(
             [*view, *serve],
             cwd=cwd,
             # The agent must not act on leanboost's `leanboost-session native` hint: Mathlib is the
             # shared read-only build, and its native code comes from leanmr/native_mathlib.py.
-            env={**env, "PYTHONPATH": str(src), "LEANBOOST_NATIVE_HINT": "0",
-                 **({"LEANBOOST_NATIVE_PRELOAD": preload} if (preload := native_preload(env)) else {})},
+            env={
+                **env,
+                "PYTHONPATH": str(src),
+                "LEANBOOST_NATIVE_HINT": "0",
+                **({"LEANBOOST_NATIVE_PRELOAD": preload} if preload else {}),
+            },
             stdin=subprocess.DEVNULL,
             stdout=output,
             stderr=subprocess.STDOUT,

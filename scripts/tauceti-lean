@@ -348,7 +348,8 @@ def native_mathlib(env):
 
     login = Path(pwd.getpwuid(os.getuid()).pw_dir)  # $HOME is the worker's isolated home here
     try:
-        return (login / ".cache/leanmr/native" / key / "preload.txt").read_text().strip() or None
+        native = Path(env.get("LEANMR_NATIVE_ROOT") or login / ".cache/leanmr/native")
+        return (native / key / "preload.txt").read_text().strip() or None
     except OSError:
         return None
 

@@ -34,6 +34,7 @@ def settings(root):
         "TAUCETI_ACTIVITY_DIR": str(activity),
         "TAUCETI_FLEET_EVENTS": str(activity / "worker-events.jsonl"),
         "TAUCETI_SHARED_MATHLIB_ROOT": str(activity / "mathlib-builds"),
+        "LEANMR_NATIVE_ROOT": str(activity / "leanmr-native"),
         "TAUCETI_BUILD_CACHE_ROOT": str(activity / "builds"),
         "TAUCETI_REVIEW_MATHLIB_CACHE": str(activity / "review-sources"),
         "TAUCETI_VERIFY_STORAGE_DIR": str(activity / "verification-storage"),

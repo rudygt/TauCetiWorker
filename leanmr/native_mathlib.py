@@ -12,7 +12,11 @@ every key: a new Mathlib pin recompiles only the modules whose C changed. A roun
 the background when its key has none (`start_background`); `collect` removes the builds of keys the
 pool no longer holds, and objects no build uses.
 
+A `disabled` file in the native root turns native Mathlib off for every round, and its text says
+why (`--disable REASON`, `--enable`); LEANMR_NO_NATIVE=1 does the same for one process tree.
+
 Usage: python -m leanmr.native_mathlib [--key KEY] [--pool POOL] [--jobs N] [--toolchain DIR]
+       python -m leanmr.native_mathlib --disable REASON | --enable
 """
 
 from __future__ import annotations
@@ -74,6 +78,17 @@ def default_pool(env=None) -> Path:
     from tauceti_worker import shared_mathlib
 
     return shared_mathlib.layout(shared_mathlib.root(env))
+
+
+def disabled(env=None) -> str | None:
+    """Why native Mathlib is off, or None while it is on."""
+    env = os.environ if env is None else env
+    if env.get("LEANMR_NO_NATIVE") == "1":
+        return "LEANMR_NO_NATIVE=1"
+    try:
+        return (native_root(env) / "disabled").read_text().strip() or "disabled"
+    except OSError:
+        return None
 
 
 def preload(key: str, env=None) -> str | None:
@@ -337,7 +352,19 @@ def main(argv=None) -> int:
     ap.add_argument("--pool", type=Path, default=None, help="the shared Mathlib pool layout (default: the worker's)")
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--toolchain", type=Path, default=None, help="default: the one matching the entry's Lean")
+    ap.add_argument("--disable", metavar="REASON", help="turn native Mathlib off for every round, saying why")
+    ap.add_argument("--enable", action="store_true", help="turn it back on")
     args = ap.parse_args(argv)
+    switch = native_root() / "disabled"
+    if args.disable:
+        switch.parent.mkdir(parents=True, exist_ok=True)
+        switch.write_text(args.disable.strip() + "\n")
+        print(f"native Mathlib is off: {switch}")
+        return 0
+    if args.enable:
+        switch.unlink(missing_ok=True)
+        print("native Mathlib is on")
+        return 0
     if not args.key:
         ap.error("--key is required outside a round (TAUCETI_SHARED_MATHLIB_KEY)")
     try:

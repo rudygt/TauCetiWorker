@@ -60,7 +60,10 @@ def native(env, log=print) -> str | None:
     Without one, a detached low-priority build starts, for later rounds; this round runs interpreted.
     leanboost on its own only finds a `lake build Mathlib:shared`."""
     key = env.get("TAUCETI_SHARED_MATHLIB_KEY")
-    if not key or env.get("LEANMR_NO_NATIVE") == "1" or env.get("LEANBOOST_NATIVE_PRELOAD"):
+    if not key or env.get("LEANBOOST_NATIVE_PRELOAD"):
+        return None
+    if why := native_mathlib.disabled(env):
+        log(f"leanmr: native Mathlib is off ({why}); this round runs interpreted")
         return None
     if preload := native_mathlib.preload(key, env):
         log(f"leanmr: native Mathlib loaded ({key[:12]})")

@@ -342,13 +342,15 @@ def native_mathlib(env):
     Built by leanmr/native_mathlib.py from the C code in Mathlib's cache. Preloading them makes the
     interpreter call compiled Mathlib code; outputs stay byte-identical to the shared cache."""
     key = env.get("TAUCETI_SHARED_MATHLIB_KEY")
-    if env.get("TAUCETI_LEANMR") != "1" or not key or env.get("LD_PRELOAD"):
+    if env.get("TAUCETI_LEANMR") != "1" or not key or env.get("LD_PRELOAD") or env.get("LEANMR_NO_NATIVE") == "1":
         return None
     import pwd
 
     login = Path(pwd.getpwuid(os.getuid()).pw_dir)  # $HOME is the worker's isolated home here
     try:
         native = Path(env.get("LEANMR_NATIVE_ROOT") or login / ".cache/leanmr/native")
+        if (native / "disabled").exists():  # leanmr/native_mathlib.py --disable
+            return None
         return (native / key / "preload.txt").read_text().strip() or None
     except OSError:
         return None

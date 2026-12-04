@@ -11,6 +11,8 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import shutil
@@ -212,6 +214,32 @@ class NativeMathlib(unittest.TestCase):
             self.assertIsNone(leanmr_session.native(dict(os.environ, TAUCETI_SHARED_MATHLIB_KEY=K3), lines.append))
         start.assert_not_called()
         self.assertIn("failed to build", lines[-1])
+
+    def test_switching_native_off_keeps_every_lean_interpreted_and_builds_nothing(self):
+        self.entry(K1)
+        self.build(K1)
+        loader = importlib.machinery.SourceFileLoader(
+            "tauceti_lean", str(Path(__file__).resolve().parents[1] / "scripts/tauceti-lean")
+        )
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        tauceti_lean = importlib.util.module_from_spec(spec)
+        loader.exec_module(tauceti_lean)
+        env = dict(os.environ, TAUCETI_LEANMR="1", TAUCETI_SHARED_MATHLIB_KEY=K1)
+        self.assertEqual(tauceti_lean.native_mathlib(env), native_mathlib.preload(K1))
+        self.assertEqual(native_mathlib.main(["--disable", "segfault in PiLp.vecNotation"]), 0)
+        lines = []
+        with patch.object(native_mathlib, "start_background") as start:
+            self.assertIsNone(leanmr_session.native(env, lines.append))
+            self.assertIsNone(leanmr_session.native(dict(env, TAUCETI_SHARED_MATHLIB_KEY=K2), lines.append))
+        start.assert_not_called()  # not even for a key without a build
+        self.assertEqual(
+            lines[0], "leanmr: native Mathlib is off (segfault in PiLp.vecNotation); this round runs interpreted"
+        )
+        self.assertIsNone(tauceti_lean.native_mathlib(env))
+        self.assertEqual(native_mathlib.collect([K1]), [])  # the switch is not swept away
+        self.assertEqual(native_mathlib.main(["--enable"]), 0)
+        self.assertEqual(tauceti_lean.native_mathlib(env), native_mathlib.preload(K1))
+        self.assertIsNone(tauceti_lean.native_mathlib(dict(env, LEANMR_NO_NATIVE="1")))
 
 
 if __name__ == "__main__":

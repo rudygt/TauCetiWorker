@@ -5,8 +5,8 @@ Opens the shared-Mathlib view and a `leanmr_session.session` the way `run_agent_
 a row, and in each runs the scripts an agent would: `leanmr-check` on the file as is, with a failing
 example appended, with the tactic at TACTIC_LINE (inside a proof mid-file) replaced by `exact foo`,
 then `leanmr-goals` and `leanmr-try` with the original tactic on that line, and the file restored;
-then `leanmr-lookup` finds Mathlib's `Finset.card_union_add_card_inter` from its statement. Each runs under the agent's prefix, in
-the daemon's mount namespace, as in a round.
+then `leanmr-lookup` finds Mathlib's `Finset.card_union_add_card_inter` and Lean's `Int.emod_lt_of_pos` from
+their statements. Each runs under the agent's prefix, in the daemon's mount namespace, as in a round.
 """
 
 import argparse
@@ -60,6 +60,12 @@ def main() -> int:
                 args.file,
                 "{α : Type*} [DecidableEq α] (s t : Finset α) : (s ∪ t).card + (s ∩ t).card = s.card + t.card",
             ),
+            0,
+        ),
+        (
+            "lookup a Lean core theorem by statement",
+            original,
+            script("leanmr-lookup", "--file", args.file, "(a : Int) {b : Int} (h : 0 < b) : a % b < b"),
             0,
         ),
     ]

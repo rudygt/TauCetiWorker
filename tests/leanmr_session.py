@@ -10,11 +10,14 @@ bwrap overlay and a stub daemon:
   1. The agent runs in the daemon's mount namespace, and each sees what the other writes.
   2. A daemon that never answers is gone before the agent mounts the view itself.
   3. A daemon that exits mid-round hands later launches back to the view, without its session.
+  4. The lemma index is brought up to date in the daemon's mount before the agent starts, and an
+     index that hangs is killed with everything it started.
 """
 
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import json
 import os
 import shutil
 import subprocess
@@ -52,6 +55,21 @@ while True:
         sys.exit(0)
 """
 
+STUB_LEMMAS = r"""
+import json, os, subprocess, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+root = Path(args[args.index("--checkout") + 1])
+mode = os.environ.get("STUB_INDEX", "ok")
+(root / "indexed").write_text(json.dumps({"argv": args, "mnt": os.readlink("/proc/self/ns/mnt")}))
+if mode == "hang":
+    (root / "index-child").write_text(str(subprocess.Popen(["sleep", "600"]).pid))
+    time.sleep(600)
+if mode == "fail":
+    sys.exit(1)
+print(json.dumps({"built": 3, "scanned": 1, "theorems": 42}))
+"""
+
 
 def gone(pid, seconds=10.0):
     deadline = time.monotonic() + seconds
@@ -74,6 +92,7 @@ class LeanMRSessionMount(unittest.TestCase):
         (self.root / "lower/base").write_text("base\n")
         (self.root / "src/leanboost/__init__.py").write_text("")
         (self.root / "src/leanboost/session.py").write_text(STUB_DAEMON)
+        (self.root / "src/leanboost/lemmas.py").write_text(STUB_LEMMAS)
         self.view = view_command(
             [(self.root / "lower", self.root / "upper", self.root / "work", self.root / "target")],
             self.root / "pool",
@@ -141,6 +160,28 @@ class LeanMRSessionMount(unittest.TestCase):
             run = self.agent(agent_prefix(), "cat target/from-daemon")
             self.assertEqual((run.returncode, run.stdout), (0, "daemon\n"), run.stderr)
         self.assertTrue(any("session exited" in line for line in self.logs))
+
+    def test_the_lemma_index_is_updated_in_the_daemons_mount_before_the_agent_starts(self):
+        with self.session() as agent_prefix:
+            indexed = json.loads((self.root / "indexed").read_text())
+            self.assertEqual(indexed["mnt"], self.ask("ping")["mnt"])
+            self.assertEqual(indexed["argv"][:3], ["index", "--checkout", str(self.root)])
+            self.assertNotEqual(agent_prefix(), self.view)
+        self.assertTrue(any("lemma index up to date" in line and "42 theorems" in line for line in self.logs))
+
+    def test_a_failed_index_is_logged_and_the_round_goes_on(self):
+        self.env["STUB_INDEX"] = "fail"
+        with self.session() as agent_prefix:
+            self.assertNotEqual(agent_prefix(), self.view)
+        self.assertTrue(any("lemma index not updated (exit 1" in line for line in self.logs))
+
+    def test_an_index_that_hangs_is_killed_with_everything_it_started(self):
+        self.env["STUB_INDEX"] = "hang"
+        with patch.object(leanmr_session, "INDEX_SECONDS", 2.0), self.session() as agent_prefix:
+            self.assertNotEqual(agent_prefix(), self.view)
+            child = int((self.root / "index-child").read_text())
+            self.assertTrue(gone(child, seconds=5.0))
+        self.assertTrue(any("not updated within 2s" in line for line in self.logs))
 
 
 if __name__ == "__main__":

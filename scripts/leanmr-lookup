@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ask LeanMR's lemma store whether Mathlib or TauCeti already states a theorem.
+"""Ask whether Lean, Mathlib or TauCeti already states a theorem.
 
 usage: leanmr-lookup [--file TauCeti/X.lean] [--open NAMESPACE] 'STATEMENT'
        leanmr-lookup --name SUBSTRING
@@ -11,23 +11,39 @@ Matching ignores binder names, implicit versus explicit binders, `>`/`≥`/`≠`
 universe names. Instance binders, argument order and universe structure must agree.
 --name searches declaration names without elaborating anything.
 
-Prints `package  declaration  module`, Mathlib first. Exit 0: found, 1: none, 2: error.
+Searches leanboost's index of this checkout (Lean, Mathlib and the TauCeti modules built here, brought
+up to date when the round starts), then LeanMR's machine-wide store (all of TauCeti at its snapshot and
+earlier rounds' theorems) for declarations the index does not have.
+
+Prints `package  declaration  module`, Lean and Mathlib first. Exit 0: found, 1: none, 2: error.
 """
 
 import os
 import pwd
+import subprocess
 import sys
 from pathlib import Path
 
-LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanmr/src")
+HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+LEANBOOST_SRC = Path(os.environ.get("LEANBOOST_SRC") or HOME / "repos/misc/leanboost/src")
+LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or HOME / "repos/misc/leanmr/src")
+STORE = Path(os.environ.get("LEANMR_LEMMA_DB") or HOME / ".local/share/leanmr/lemma-store/store.sqlite")
 
 
 def main(argv: list[str]) -> int:
     if not argv or any(a in ("-h", "--help") for a in argv):
         print(__doc__.strip())
         return 0 if argv else 2
+    if (LEANBOOST_SRC / "leanboost" / "lemmas.py").is_file():
+        root = Path(os.environ.get("LEANMR_ROOT") or os.getcwd()).resolve()
+        env = {**os.environ, "PYTHONPATH": str(LEANBOOST_SRC)}
+        if sessions := os.environ.get("LEANMR_SESSION_DIR"):
+            env["LEANBOOST_SESSION_DIR"] = sessions  # the round's warm session elaborates the statement
+        store = ["--catalog", str(STORE)] if STORE.is_file() else []
+        command = [sys.executable, "-m", "leanboost.lemmas", "lookup", "--checkout", str(root), *store, *argv]
+        return subprocess.call(command, env=env)
     if not (LEANMR_SRC / "leanmr" / "lemma_store.py").is_file():
-        print(f"leanmr-lookup: no LeanMR lemma store at {LEANMR_SRC}; set LEANMR_SRC", file=sys.stderr)
+        print(f"leanmr-lookup: neither leanboost ({LEANBOOST_SRC}) nor LeanMR ({LEANMR_SRC}) is there", file=sys.stderr)
         return 2
     sys.path.insert(0, str(LEANMR_SRC))
     from leanmr.lemma_store import main as lemma_store

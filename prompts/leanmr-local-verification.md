@@ -30,8 +30,8 @@ duplicates, ask the lemma store whether the statement already exists:
 `__LEANMR_LOOKUP__ --file <File.lean> '<statement>'` (for example
 `__LEANMR_LOOKUP__ --file TauCeti/Topology/CompactOpen.lean '∀ x : ℝ, 0 ≤ Real.sqrt x'`). It
 elaborates the statement against that file's imports and matches it, up to binder names, implicit
-binders and `≥`/`≠` spellings, against every Mathlib and Tau Ceti theorem, usually in under a
-second once warm. Write every variable as a binder: the file's `variable`s and `open`s do not apply
+binders and `≥`/`≠` spellings, against every Lean, Mathlib and Tau Ceti theorem, usually in under
+a second once warm. Write every variable as a binder: the file's `variable`s and `open`s do not apply
 (pass `--open NAMESPACE`). `--name SUBSTRING` searches declaration names. A match means reuse it;
 no match is not proof of novelty, so still search by name and defining formula.
 

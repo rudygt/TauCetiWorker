@@ -169,7 +169,11 @@ I/O, below):
    evidence (the worker replays the chain itself and resolves each conflict in turn,
    docs/queue/repair-task.md, "Rebase conflicts: one commit at a time");
    a head with an open task waits for a worker; otherwise CI (below) and, on a pass, promotion
-   through the outbox.
+   through the outbox. Before sending the CI request of a head whose tip passed its own
+   verification (`_verified_awaiting_dispatch`, which a head sealed from its prepared pre-rebase
+   meets once based on the canonical commit), step 6's pre-rebase and step 7's pre-rebased
+   preparation run here, and the outbox is drained so the new task's refs are on GitHub: the send
+   takes minutes, and the next batch's preparation should not wait for it (decision 330).
 6. Pre-rebase (below): supersede stale `pre_rebase` tasks; once the head's chain is submitted and
    waits for its verdict, replay the oldest open batch onto the head's tip, creating a `pre_rebase`
    task for a conflict only once the batch is prepared (below).
@@ -311,7 +315,8 @@ pre_rebase task T`), and each open batch's status carries `background` (below).
 Pre-rebase (item 9 of "Pipeline acceleration behind the head" in the plan): once the head's chain is
 submitted and validated and waits for its CI verdict (`_pre_rebase_blocked` is None: the head is based
 on the canonical commit, has no open task and no claim, and its current version has a dispatched
-attempt that is pending, passed, or failed on infrastructure), the oldest open batch is replayed onto
+attempt that is pending, passed, or failed on infrastructure, or its tip passed its own verification
+and only the send of its CI request is outstanding, decision 330), the oldest open batch is replayed onto
 the head's tip with `chain.replay`, never earlier, since the head's unsettled conflicts and build
 would leak into the replay; `pre_rebase_enabled` turns it off. The batch stays open on its own base
 and keeps its own chain (insertion appends there); the result is recorded beside it
@@ -478,7 +483,8 @@ in `artifact_pool.seeds` ran with the read-only seed packages (`packages: "seed"
 candidate-writable packages loads configurations and Mathlib's cache executable that candidate code
 may have written, which could fetch anything into the pool; and every repair-cache revision seeded
 into it both lands with the tip or already has (the tip, one of its ancestors, one of the batch's
-own `batch_tips`, or the tip a `landed` batch landed as) and has clean provenance itself. Another
+own `batch_tips`, a prepared tip of its own pre-rebased chain whose `onto` lands with the tip
+(`_prepared_tips`), or the tip a `landed` batch landed as) and has clean provenance itself. Another
 batch's unlanded tip (a head's earlier tip, a landed batch's superseded one) can hold outputs of
 members that never land. Provenance is the `output_provenance` table (`_record_provenance`): when a
 submission or clean release of a tip carries an `artifact_pool` that passes the same rule, the tip's
@@ -632,6 +638,22 @@ between the head's own previous tips and its `base_sha` the controller appends t
 hold outputs of members that never landed (decision 202).
 Every task's `warm_revs` (`Controller._warm_revs`) names the same tips after the batch tips it lists
 and before the base.
+
+A prepared pre-rebased chain becomes a `batch_tips` entry only when the head it was prepared on lands
+as that tip and `main` stays there. When `main` moves first (a control-file lane batch or a direct
+commit lands), the seal replays the prepared chain onto the new `main`, and the prepared tip, whose
+outputs a worker published and whose tree differs only in what `main` added, would otherwise be
+listed nowhere: staging then rebuilt the batch's whole dependency closure (batch 1525, 5 December).
+So between the batch's previous tips and the landed heads' tips, the dispatch also lists, newest first
+and at most `REPAIR_OUTPUTS_PREVIOUS_TIPS`, the tips preparations of the batch's pre-rebased chain
+published, adopted submissions (`pre-rebase-prepared` journal entries) and clean releases (`prepared`
+with `pre_rebased`), by `Controller._prepared_tips`, whose outputs
+have this batch's clean provenance (`output_provenance`) and whose `onto` lands with the head's tip:
+an ancestor of it, or the tip a `landed` batch landed as. Such a tip holds only the batch's own
+members on landed code, like its own `batch_tips`, so `_pool_problem` accepts it as a seed by the
+same rule, after the cheaper landed-batch check and with at most one `git merge-base` per distinct
+`onto`. Every task kind but `pre_rebase` names them in `warm_revs` after the batch's previous
+tips, by the same rule against the task's tip.
 
 Staging never builds on a `main` revision whose Lake cache is not published. Before any dispatch
 (after a live run is re-adopted, which needs none) the controller asks the public revision endpoint
@@ -1017,6 +1039,8 @@ and reported in status:
 | `sealed_successor_min_members` | 100 | seal oldest unsealed batches at this size until two active batches are sealed in total, including the head; 0 disables new successor sealing |
 | `repair_concurrency` | 1 | maximum live task claims in total; background tasks hold at most one fewer, so 1 allows no background claims |
 | `background_start_limit` | 2 | a non-head task may start only while the total live claim count is below this limit; with repair concurrency 3, only a head task can increase the total from two to three |
+| `critical_lean_jobs` | 32 | Lean jobs of the next head's pre-rebased preparation's builds within the repair workers' host-wide budget ([repair-task.md](repair-task.md), "Host-wide Lean job budget"); at most the per-build cap (16) turns the budget off. Sent in every claim's `extra.lean_budget` and renewal, so it reaches running tasks |
+| `repair_lean_job_budget` | 48 | the host's Lean jobs the critical preparation and the other repair workers' builds share; 0 turns the budget off |
 | `stall_interval_seconds` | 900 | build silence after which status raises a stall |
 | `publication_enabled` | false | shadow mode when false: no dispatch, promotion, comment, label, close or ref push; status says what would happen |
 | `claim_ttl_seconds` | 900 | claim lifetime between renewals |
@@ -1057,7 +1081,8 @@ and reported in status:
 | `base_cache_alert_seconds` | 7200 | a wait for a published base this long raises a status alert and one direct message; 0 never |
 | `emergency_enabled` | false | accept emergency requests (`bors emergency`, `POST /admin/emergency`); off refuses them `disabled`, and a request already accepted keeps running |
 | `emergency_evict` | false | the emergency batch takes the head from a running ordinary head unless it is about to land or publishing its final oleans (`_evict`); off, it waits for the running head to land |
-| `control_lane_enabled` | false | with mixed sources admitted under GitHub primary, stage GitHub PRs whose own diff leaves the native path policy in the control-file lane batch, sealed next after the emergency batch and never repaired ([mixed-sources.md](mixed-sources.md), "The control-file lane"); off stages a live lane batch as an ordinary one |
+| `control_lane_enabled` | false | with mixed sources admitted under GitHub primary, stage GitHub PRs whose own diff leaves the native path policy in the control-file lane batch, sealed next after the emergency batch and never repaired ([mixed-sources.md](mixed-sources.md), "The control-file lane"); off stages a live lane batch as an ordinary one, and a control-file PR joins ordinary batches with a repository admin's grant of its head (decision 344, "Admin scope grants in ordinary batches") |
+| `control_lane_yields_to_prepared` | true | when the head lands, the lane batch lets the next ordinary batch go first once if that batch's preparation on `main` is finished or claimed, and goes right after it (`_lane_yields_to`, decision 330 B; [mixed-sources.md](mixed-sources.md), "The control-file lane"); off, the lane batch always goes first |
 | `sprint_label` | empty | sprint mode: only waiting inputs whose PR carries this label (case-insensitive, `inputs.labels`) enter batches; setting it dissolves every open batch but the emergency batch and a head it evicted, returning members to waiting with their approvals (`_dissolve_open_batches`); the head is untouched ([operations.md](operations.md), "Sprint mode") |
 | `no_repair_labels` | `["dont-repair-in-queue"]` | labels (case-insensitive) by which an author opts a PR out of agent edits; such a member is only ever emptied and withdrawn as `problem-anticipated` |
 | `main_integration_enabled` | false | the main-integration backfill (below): build queued members of unsealed batches on the current canonical commit while PR CI is idle |

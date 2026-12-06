@@ -528,6 +528,38 @@ class Storage(unittest.TestCase):
             storage.collect([], deadline=start + 400, run_deadline=start + 1000)
         self.assertLess(walked.call_args.kwargs["deadline"], start + 400)  # deletion is urgent: no extension
 
+    def test_a_deferred_walk_for_the_cap_alone_may_use_the_whole_run(self):
+        start = time.monotonic()
+        with patch.object(storage, "_plan", return_value=("full", "cap")):
+            with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+                storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+            self.assertLess(walked.call_args.kwargs["deadline"], start + 400)  # no deferral yet: half the slice
+            with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):
+                storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+            # After a deferral, with no long walk yet, the first one is due at once.
+            with patch.object(
+                storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")
+            ) as walked:
+                storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+            self.assertGreaterEqual(walked.call_args.kwargs["deadline"], start + 940)
+            # A long walk that missed: short walks, so deletion keeps its time, until the backoff
+            # from it has elapsed, however often they rewrite attempted_at.
+            for _ in range(3):
+                with patch.object(
+                    storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")
+                ) as walked:
+                    storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+                self.assertLess(walked.call_args.kwargs["deadline"], start + 400)
+            wait = storage._retry_wait(json.loads(self.inventory_record.read_text()))
+            self.age_inventory(extended_at=wait)
+            with patch.object(storage, "inventory", wraps=storage.inventory) as walked:
+                result = storage.collect([], deadline=start + 400, run_deadline=start + 1000)
+        self.assertGreaterEqual(walked.call_args.kwargs["deadline"], start + 940)
+        self.assertNotIn("extended_at", json.loads(self.inventory_record.read_text()))
+        self.assertTrue(storage._retry_due(dict(deferrals=1, extended_at=10**400), time.time()))
+        self.assertIsNotNone(walked.call_args.kwargs["abort"])  # space running short still stops it
+        self.assertEqual(result["inventory"]["mode"], "full")
+
     def test_space_running_short_stops_a_long_walk_and_gives_deletion_the_run(self):
         storage.collect([])
         with patch.object(storage, "inventory", side_effect=storage.InventoryDeferred("inventory deadline")):

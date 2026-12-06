@@ -11,9 +11,11 @@ import random
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from pathlib import Path
@@ -70,6 +72,7 @@ from .config import (
     respect_claims,
     roadmap_areas,
     roadmap_only,
+    roadmap_report_label,
     roadmap_skip,
     roadmap_targets,
     warn_red,
@@ -2761,10 +2764,23 @@ def _do_fixlike(
             )
     # Every PR repair runs unattended: repair, answer the finding, or close owned work.
     may_close = not foreign and not getattr(p, "automatic_bump", False) and owns_pr(sv, p, casefold_legacy=True)
+    # The roadmaps, read-only, for a repair that finds the PR's roadmap statement wrong. They are
+    # staged just before the agent starts (stage_roadmap), so a stale selection fetches nothing; an
+    # unguessable slot keeps text quoted into the prompt from standing in for it.
+    roadmap_slot = f"\0roadmap-checkout-{os.urandom(8).hex()}\0"
+
+    def stage_roadmap(prompt):
+        """The prompt with the roadmap paragraph filled in, and the Bubble mounts it needs. Optional:
+        without the checkout the repair goes ahead and the paragraph says the marker must wait."""
+        roadmap = roadmap_snapshot(w)
+        mounts = [f"{roadmap[0]}:/opt/roadmap:ro"] if roadmap else []
+        return prompt.replace(roadmap_slot, repair_roadmap_text(roadmap, bubble, roadmap_report_label())), mounts
+
     prompt += "\n" + fill_prompt(
         HERE / "prompts" / "pr-outcome.md",
         PR=pr,
         HEAD=head,
+        ROADMAP_CHECKOUT=roadmap_slot,
         DESCRIPTION_COMMAND=description_command(pr),
         CLOSE_AUTHORITY=(
             "You may close this PR only while its live author is the authenticated account on this source forge"
@@ -2815,9 +2831,16 @@ def _do_fixlike(
     if bubble:
         # The PR's head repo (its own fork, for a fork-PR) gets git fetch/push in the bubble. bubble also
         # auto-derives this from a PR target, so it's explicit/testable belt-and-suspenders (kim-em/bubble#320).
+        prompt, roadmap_mounts = stage_roadmap(prompt)
         with MaintenanceStop(w, c, explicit=explicit) as stop:
             rc = run_in_bubble(
-                w, f"{TAUCETI}/pull/{pr}", prompt, opts, allow_push=f"{p.head_owner}/{p.head_repo}", cancel_event=stop
+                w,
+                f"{TAUCETI}/pull/{pr}",
+                prompt,
+                opts,
+                mounts=roadmap_mounts,
+                allow_push=f"{p.head_owner}/{p.head_repo}",
+                cancel_event=stop,
             )
     else:
         if not prepare_checkout(w.cfg, work=label, pr=pr):
@@ -2862,6 +2885,7 @@ def _do_fixlike(
         push_scope = current_round_id() or os.urandom(16).hex()
         scoped_push_marker = f"refs/tauceti/published/scope/{push_scope}/{p.head_ref.removeprefix('refs/heads/')}"
         scoped_published_before = _rev(co, scoped_push_marker)
+        prompt, _ = stage_roadmap(prompt)
         agent_started = time.time()
         try:
             with (
@@ -3159,10 +3183,11 @@ def do_progress(w, sv, c, opts, bubble) -> int | None:
     — merged PR descriptions reaching the model — is bounded by the merge gate, which only ever admits
     two markdown files in one directory.
     """
-    # ONE global claim, not one per area: the decision itself (which roadmap is busiest) is global, so
+    # ONE global claim while choosing: the decision itself (which roadmap is busiest) is global, so
     # two workers must not be choosing at the same moment. `claim.sh` takes arbitrary keys, so this uses
     # a bare `progress` key rather than Claims.begin_branch_work, which is branch-shaped and also sets
-    # push-arbiter env this kind has no use for.
+    # push-arbiter env this kind has no use for. Once `plan` has named a roadmap the round exchanges
+    # it for `progress-report/<roadmap>` (_ProgressClaim), and `plan` is told the roadmaps so held.
     #
     # This is [COOP] dedup only, and deliberately so: the guarantees that actually hold are GitHub-side
     # — `plan` refuses an area with an open progress PR, and the branch name is a pure function of the
@@ -3208,26 +3233,99 @@ def _progress_host_lock() -> int | None:
     return fd
 
 
+# A report is written under `progress-report/<roadmap>`. The namespace is git refs, where `progress`
+# and `progress/<roadmap>` cannot both exist.
+PROGRESS_REPORT_CLAIMS = "progress-report"
+_PROGRESS_AREA_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # scripts/claim.sh require_key, without `/`
+
+
+class _ProgressClaim:
+    """The leases a progress round holds: `progress` whenever `plan` chooses a roadmap, and
+    `progress-report/<roadmap>` from then on, so the next worker can choose while this one writes."""
+
+    def __init__(self):
+        # claim.sh lets equal owner strings renew and delete each other's leases, and a worker id
+        # (`worker1`) is unique only on its host: the round owns its leases under a token of its own.
+        owner = f"{os.environ.get('TAUCETI_WORKER_ID') or socket.gethostname()}.{uuid.uuid4().hex}"
+        self.env = {**os.environ, "CLAIM_REPO": claims_repo(), "TAUCETI_WORKER_ID": owner}
+        self.held = []
+
+    def _run(self, *args, **kwargs):
+        return subprocess.run([CLAIM_SH, *args], capture_output=True, env=self.env, **kwargs)
+
+    def acquire(self, key: str) -> int:
+        """claim.sh's verdict, asked every time. A lease in `held` is renewed, never taken anew: one
+        that lapsed and is another worker's, or was that worker's and is released, is lost and dropped."""
+        rc = self._run("renew" if key in self.held else "acquire", key, str(CLAIM_TTL_S)).returncode
+        if rc == 0 and key not in self.held:
+            self.held.append(key)
+        elif rc == 1 and key in self.held:
+            self.held.remove(key)
+        return rc
+
+    def renew(self) -> bool:
+        """Whether every lease in `held` is still this round's, each with a full term from now."""
+        return all([self.acquire(key) == 0 for key in list(self.held)])
+
+    def release(self, keep: str | None = None) -> None:
+        for key in [key for key in self.held if key != keep]:
+            self._run("release", key)
+            self.held.remove(key)
+
+    def narrow(self, area: str) -> int:
+        """Exchange the held leases for `area`'s, taking the new one first. claim.sh's verdict: on 0
+        the others are released; otherwise they are kept. A name that is no claim key keeps them."""
+        key = f"{PROGRESS_REPORT_CLAIMS}/{area}"
+        if not _PROGRESS_AREA_KEY.fullmatch(area):
+            return 0
+        rc = self.acquire(key)
+        if rc == 0:
+            self.release(keep=key)
+        return rc
+
+    def written_elsewhere(self) -> list[str]:
+        """The roadmaps other workers hold an unexpired report lease on; none when the listing fails."""
+        try:
+            listing = self._run("list", "--full", PROGRESS_REPORT_CLAIMS, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if listing.returncode or not isinstance(listing.stdout, str):
+            return []
+        areas, now = set(), time.time()
+        for line in listing.stdout.splitlines():
+            key, _, lease = line.partition("\t")
+            try:
+                expires = json.loads(lease).get("expires_at")
+            except (ValueError, AttributeError):
+                continue
+            if (
+                key not in self.held
+                and key.startswith(PROGRESS_REPORT_CLAIMS + "/")
+                and type(expires) is int
+                and expires > now
+            ):
+                areas.add(key[len(PROGRESS_REPORT_CLAIMS) + 1 :])
+        return sorted(areas)
+
+
 def _do_progress_claimed(w, opts) -> int | None:
-    claim_env = {**os.environ, "CLAIM_REPO": claims_repo()}
-    rc_claim = subprocess.run(
-        [CLAIM_SH, "acquire", "progress", str(CLAIM_TTL_S)], capture_output=True, env=claim_env
-    ).returncode
+    claim = _ProgressClaim()
+    rc_claim = claim.acquire("progress")
     if rc_claim == 1:
         log("progress: another worker holds the progress claim — skipping (COOP dedup)")
         return None
     if rc_claim != 0:
         # Not bounded like the other claimed work: skipping a progress report stops nothing else.
         log(
-            f"progress: claim acquire errored (rc={rc_claim}) against {claim_env['CLAIM_REPO']} — skipping. "
+            f"progress: claim acquire errored (rc={rc_claim}) against {claim.env['CLAIM_REPO']} — skipping. "
             f"If this repeats, this account cannot push there; set CLAIM_REPO=<a repo your whole fleet can "
             f"push to> to pick the namespace yourself."
         )
         return None
     try:
-        return _do_progress_inner(w, opts)
+        return _do_progress_inner(w, opts, claim)
     finally:
-        subprocess.run([CLAIM_SH, "release", "progress"], capture_output=True, env=claim_env)
+        claim.release()
 
 
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -3369,7 +3467,7 @@ def _progress_documentation_wait(w, reason, *, recovery=False):
     raise DocumentationUnavailable(f"waiting-documentation: {reason}", retry_at=retry_at)
 
 
-def _prepare_progress(w, run_tool, roadmap_dir, work):
+def _prepare_progress(w, run_tool, roadmap_dir, work, claim=None):
     """Retry only free mechanical work. Keep the last coherent artifacts until replacement succeeds."""
     from . import progress_publication as publication
 
@@ -3401,6 +3499,8 @@ def _prepare_progress(w, run_tool, roadmap_dir, work):
         }
 
     for attempt in range(3):
+        if attempt and not _progress_choosing_claim(claim):
+            return _progress_contended(w)
         # Checkout preparation and facts collection can take time. Observe
         # reports that landed since the round's fetch before every plan.
         if subprocess.run(["git", "-C", str(roadmap_dir), "fetch", "-q", "origin"]).returncode:
@@ -3430,6 +3530,7 @@ def _prepare_progress(w, run_tool, roadmap_dir, work):
                         str(progress_host_dir() / "label-cache.json"),
                         "--out",
                         str(plan_file),
+                        *(f"--skip-area={area}" for area in (claim.written_elsewhere() if claim else ())),
                     ),
                 ),
                 ("facts", ("--plan", str(plan_file), "--code-dir", str(w.cfg.checkout), "--out", str(facts_file))),
@@ -3474,6 +3575,8 @@ def _prepare_progress(w, run_tool, roadmap_dir, work):
                         w.counters.write("progress-docs-retry-at", 0)
                         _progress_mechanical_delay(w, PROGRESS_ATTEMPT_GAP)
                         return None
+                    if not _progress_narrow_claim(claim, plan["roadmap"]):
+                        return _progress_contended(w)
             else:
                 try:
                     facts = json.loads(facts_file.read_text())
@@ -3525,7 +3628,44 @@ def _install_progress_body(source, target):
         Path(name).unlink(missing_ok=True)
 
 
-def _do_progress_inner(w, opts) -> int | None:
+def _progress_narrow_claim(claim, area) -> bool:
+    """Whether the round may go on with `area`: its report lease is this round's, or there is no claim."""
+    if claim is None:
+        return True
+    rc = claim.narrow(area)
+    if rc == 1:
+        log(f"progress: another worker is writing {area}'s report — skipping (COOP dedup)")
+    elif rc:
+        log(f"progress: claim acquire errored (rc={rc}) for {area}'s report — skipping")
+    return rc == 0
+
+
+def _progress_contended(w) -> None:
+    """End a round that lost a claim to another worker: the roadmap is that worker's, and the next
+    round is due as after a plan with nothing to write, not after a failed attempt."""
+    w.counters.write("progress-docs-waits", 0)
+    w.counters.write("progress-docs-retry-at", 0)
+    _progress_mechanical_delay(w)
+
+
+def _progress_choosing_claim(claim) -> bool:
+    """Whether the round may run `plan`: `progress` is this round's, or there is no claim. A replan
+    comes here holding only its roadmap's lease, which may have lapsed during `facts`."""
+    if claim is None:
+        return True
+    # A lease lost meanwhile leaves `held`: the plan is told that roadmap is taken, and a `progress`
+    # that lapsed under a plan asking to be run again is asked for afresh.
+    for key in [key for key in claim.held if key != "progress"]:
+        claim.acquire(key)
+    rc = claim.acquire("progress")
+    if rc:
+        log(
+            f"progress: the progress claim is {'held by another worker' if rc == 1 else f'unavailable (rc={rc})'} — not replanning"
+        )
+    return rc == 0
+
+
+def _do_progress_inner(w, opts, claim=None) -> int | None:
     from . import progress_publication as publication
 
     retained = publication.retained(w.cfg)
@@ -3541,6 +3681,13 @@ def _do_progress_inner(w, opts) -> int | None:
             saved = publication.park(w.cfg, retained, "publication recovery attempt limit reached")
             log(f"progress: parked prepared report for recovery at {saved}; selecting unrelated work")
             w.counters.write(PROGRESS_ERROR_KEY, 0)
+            return None
+        # Before the attempt is charged: a roadmap held elsewhere is no attempt at publication.
+        try:
+            area = json.loads((w.cfg.state / "progress/work/plan.json").read_text())["roadmap"]
+        except (OSError, ValueError, KeyError, TypeError):
+            area = None
+        if isinstance(area, str) and not _progress_narrow_claim(claim, area):
             return None
         retained = publication.defer(w.cfg, retained)
     # Reserve separate mechanical spacing before checkout and every fallible preparation step.
@@ -3637,9 +3784,12 @@ def _do_progress_inner(w, opts) -> int | None:
         log("progress: resuming prepared report publication with retained prose and window")
         return _apply_prepared_progress(w, run_tool, roadmap_dir, work, retained)
 
-    prepared = _prepare_progress(w, run_tool, roadmap_dir, work)
+    prepared = _prepare_progress(w, run_tool, roadmap_dir, work, claim)
     if prepared is None:
         return None
+    if claim and not claim.renew():
+        log("progress: this round's claim lapsed while it prepared — not writing")
+        return _progress_contended(w)
     new_plan, new_facts = prepared
     plan = json.loads(new_plan.read_text())
     publication.begin_writing(w.cfg)
@@ -3984,6 +4134,93 @@ def assign_target(w, path: Path, only: str, skip: list[str], within=None) -> tup
     )
 
 
+def roadmap_head(path: Path) -> str:
+    """The commit of the roadmap checkout at `path`, or "" when it cannot be read."""
+    head = subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True, text=True)
+    sha = head.stdout.strip() if head.returncode == 0 else ""
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
+
+
+def report_issue_text(label: str | None, *, bubble: bool = False) -> str:
+    """The roadmap prompt's sentence sending a report from a round with no PR to the open issue carrying
+    `label` in the library on the round's own forge; empty without a label. The agent looks the issue up
+    only if it needs it: the harness makes no call. A GitHub round uses two REST calls, which Bubble's
+    repository-scoped proxy allows. A Forgejo round runs on the host with the source-bound `gh` wrapper,
+    which emulates `gh issue list` (issues only, label filter) and posts issue comments through `gh api`
+    itself (source_cli.api_command); it has no Bubble path, so a Bubble round with a Forgejo source
+    gets nothing."""
+    from .worker_sources import current
+
+    source = current()
+    if label is None or (source is not None and bubble):
+        return ""
+    return (
+        " If not even the counterexample can land as a PR, post the section and marker (`effect` `blocked`, "
+        f"checked as above) as one comment on the open issue labelled `{label}`, if any: "
+        f"{collecting_issue_command(label, source)}."
+    )
+
+
+def collecting_issue_command(label: str, source) -> str:
+    """The command, in backticks, that comments `<file>` on the library's open issue carrying `label`
+    on the round's forge (`source` is worker_sources.current()); it posts nothing when no open issue
+    carries the label."""
+    if source is None:
+        return (
+            f"`n=$(gh api 'repos/{TAUCETI}/issues?labels={label}&state=open&per_page=1' --jq '.[].number') "
+            f'&& [ -n "$n" ] && gh api repos/{TAUCETI}/issues/$n/comments -F body=@<file>`'
+        )
+    return (
+        f"`n=$(gh issue list --repo {source.repo} --label {label} --limit 1 --json number --jq '.[].number') "
+        f'&& [ -n "$n" ] && gh api repos/{source.repo}/issues/$n/comments -F body=@<file>`'
+    )
+
+
+def roadmap_snapshot(w) -> tuple[Path, str] | None:
+    """The worker's read-only roadmap checkout and its commit, refreshed as roadmap rounds refresh it
+    (one shared shallow fetch per host and hour); None when it cannot be had. Never raises."""
+    path = w.cfg.state / "refs" / "roadmap"
+    try:
+        if fetch_ref(ROADMAP, path) and (sha := roadmap_head(path)):
+            return path, sha
+    except Exception as error:  # The roadmap serves an optional report; it must never stop a repair.
+        log(f"roadmap checkout unavailable ({type(error).__name__}); repairing without it")
+        return None
+    log("roadmap checkout unavailable; repairing without it")
+    return None
+
+
+def repair_roadmap_text(roadmap: tuple[Path, str] | None, bubble: bool, label: str | None = None) -> str:
+    """The pr-outcome.md sentence that points a roadmap report at the staged roadmap checkout. With the
+    collecting issue's `label`, on GitHub, it adds where the report goes when the workspace cannot edit
+    the description (agents.description_command): the review and the job board read reports only from
+    the description or the collecting issue. Forgejo lets the PR's poster edit its body."""
+    if roadmap is None:
+        return "No roadmap checkout is staged this round: leave the marker out and say so in your final answer."
+    active = (
+        ("/opt/roadmap" if bubble else str(roadmap[0])) + "/" + os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
+    )
+    marker = (
+        '<!--tauceti-roadmap-report:v1 {"roadmap":"<folder>","file":"README.md","roadmap_sha":"'
+        + roadmap[1]
+        + '","anchor":"<quote>","kind":"false-statement","effect":"worked-around"}-->'
+    )
+    text = (
+        f"The roadmaps are checked out read-only at `{active}`; the line is `{marker}`. Run "
+        f'`"{wrapper_bin(bubble)}/roadmap-report-check" --roadmaps {active} <file>`: it says what each field must be.'
+    )
+    from .self_tested_label import forgejo
+    from .worker_sources import current
+
+    if label is None or forgejo(current()):
+        return text
+    return text + (
+        " If your workspace cannot edit the description, post the section and marker on the open issue "
+        f"labelled `{label}` with {collecting_issue_command(label, current())} and link that comment in your "
+        "reply on the finding's thread."
+    )
+
+
 def do_roadmap(w, sv, c, opts, bubble) -> int:
     os.environ["TAUCETI_VERIFY_POLICY"] = "ordinary"
     only = c.reason or "any"
@@ -4023,6 +4260,8 @@ def do_roadmap(w, sv, c, opts, bubble) -> int:
         raise Die(f"fetch {REVIEW} failed")
     bundle = stage_rubrics(refs / "review", refs / "rubrics")
     os.environ["TAUCETI_REQUIRE_TARGET_MARKER"] = "1"
+    roadmap_dir_name = os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")
+    roadmap_sha = roadmap_head(refs / "roadmap")
     # Author from the contributor's OWN fork: push the new branch there and open the PR from it, so the
     # worker never needs write access to canonical (and canonical stays free of WIP branches). The agent
     # builds against canonical main (the bubble/checkout still targets TAUCETI) — only the push redirects.
@@ -4107,10 +4346,10 @@ other contributors' claims, or the hard rules of the repo.
                 AGENT=opts.agent_name,
                 FORK=fork_owner,
                 WORKERID=w.cfg.wid,
-                ROADMAP_DIR="/opt/roadmap/" + os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap"),
-                **roadmap_reading(
-                    "/opt/roadmap/" + os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap"), bubble=True
-                ),
+                ROADMAP_DIR="/opt/roadmap/" + roadmap_dir_name,
+                **roadmap_reading("/opt/roadmap/" + roadmap_dir_name, bubble=True),
+                ROADMAP_SHA=roadmap_sha or "(unknown: run `git rev-parse HEAD` in the roadmap checkout)",
+                REPORT_ISSUE=report_issue_text(roadmap_report_label(), bubble=True),
                 REVIEW_DIR="/opt/review",
                 RUBRICS=(
                     f"/opt/rubrics/{RUBRIC_BUNDLE}"
@@ -4140,8 +4379,10 @@ other contributors' claims, or the hard rules of the repo.
         AGENT=opts.agent_name,
         FORK=fork_owner,
         WORKERID=w.cfg.wid,
-        ROADMAP_DIR=str(refs / "roadmap" / os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap")),
-        **roadmap_reading(str(refs / "roadmap" / os.environ.get("TAUCETI_ROADMAP_DIR", "TauCetiRoadmap"))),
+        ROADMAP_DIR=str(refs / "roadmap" / roadmap_dir_name),
+        **roadmap_reading(str(refs / "roadmap" / roadmap_dir_name)),
+        ROADMAP_SHA=roadmap_sha or "(unknown: run `git rev-parse HEAD` in the roadmap checkout)",
+        REPORT_ISSUE=report_issue_text(roadmap_report_label()),
         REVIEW_DIR=str(refs / "review"),
         RUBRICS=(str(bundle) if bundle is not None else f"{refs / 'review' / 'rubrics'} (read every .md file in it)"),
         SOURCE_GUIDANCE=source_guidance,

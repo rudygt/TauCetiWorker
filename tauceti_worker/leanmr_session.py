@@ -11,6 +11,7 @@ tactic line and run a replacement tactic there without editing the file.
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import json
 import os
 import pwd
@@ -51,9 +52,13 @@ def leanmr_src(env=os.environ) -> Path:
     return Path(env.get("LEANMR_SRC") or _login_home() / "repos/misc/leanmr/src")
 
 
-def leanboost_src(env=os.environ) -> Path:
-    """leanboost's source: the session daemon and `leanmr-check`/`-goals`/`-try` behind it."""
-    return Path(env.get("LEANBOOST_SRC") or _login_home() / "repos/misc/leanboost/src")
+def leanboost_env(env=os.environ) -> dict[str, str] | None:
+    """What to add to a process's environment to run leanboost (the session daemon, its lemma index, and
+    `leanmr-check`/`-goals`/`-try`/`-lookup` behind them): nothing for the release the worker installs, or
+    PYTHONPATH for the source tree LEANBOOST_SRC names instead. None when that leanboost is not there."""
+    if src := env.get("LEANBOOST_SRC"):
+        return {"PYTHONPATH": src} if (Path(src) / "leanboost" / "session.py").is_file() else None
+    return {} if importlib.util.find_spec("leanboost") else None
 
 
 def native(env, log=print) -> str | None:
@@ -158,7 +163,7 @@ def _stop(proc: subprocess.Popen, sessions: Path) -> None:
         time.sleep(0.05)
 
 
-def index_lemmas(prefix: list[str], cwd: Path, env: dict, src: Path, logdir: Path, log=print) -> None:
+def index_lemmas(prefix: list[str], cwd: Path, env: dict, logdir: Path, log=print) -> None:
     """Bring leanboost's lemma index of the checkout up to date for `leanmr-lookup`: Lean, Mathlib and
     the TauCeti modules built here. About a second when nothing was rebuilt; a few minutes for a
     checkout's first index. It runs in the daemon's mount, and nothing it starts outlives it. Never
@@ -167,8 +172,14 @@ def index_lemmas(prefix: list[str], cwd: Path, env: dict, src: Path, logdir: Pat
     started = time.monotonic()
     with (logdir / "leanboost-index.log").open("w") as output:
         proc = subprocess.Popen(
-            command, cwd=cwd, env={**env, "PYTHONPATH": str(src)}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=output, text=True, start_new_session=True,
+            command,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=output,
+            text=True,
+            start_new_session=True,
         )
         try:
             out, _ = proc.communicate(timeout=INDEX_SECONDS)
@@ -204,8 +215,8 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
     lives, the agent mounts the view itself. The daemon is stopped before the caller's round-end
     relink, which needs a quiescent checkout."""
     view = list(prefix or [])
-    src = leanboost_src(env)
-    if not (enabled(env) and view and (src / "leanboost" / "session.py").is_file()):
+    leanboost = leanboost_env(env)
+    if not (enabled(env) and view and leanboost is not None):
         yield lambda: view
         return
     sessions = _fresh_session_dir(Path(env["TAUCETI_VERIFY_STATE"]))
@@ -231,7 +242,7 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
             # shared read-only build, and its native code comes from leanmr/native_mathlib.py.
             env={
                 **env,
-                "PYTHONPATH": str(src),
+                **leanboost,
                 "LEANBOOST_NATIVE_HINT": "0",
                 **({"LEANBOOST_NATIVE_PRELOAD": preload} if preload else {}),
             },
@@ -277,7 +288,7 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
 
         env.update({SESSION: str(sessions), ROOT: str(cwd)})
         log(f"leanmr: session ready ({sessions}); the agent joins its mount namespace")
-        index_lemmas(joined, cwd, env, src, logdir, log)
+        index_lemmas(joined, cwd, {**env, **leanboost}, logdir, log)
         yield agent_prefix
     finally:
         leave()

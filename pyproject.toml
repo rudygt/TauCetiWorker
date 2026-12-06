@@ -15,6 +15,8 @@ dependencies = [
     "psutil>=7; sys_platform == 'darwin'",
     "cryptography>=42",
     "anthropic>=2.12,<3",
+    # The LeanMR rounds' session, checks and lemma lookup (TAUCETI_LEANMR=1); LEANBOOST_SRC runs a source tree instead.
+    "leanboost @ git+https://github.com/rudygt/leanboost@v0.2.0",
 ]
 
 # The TauCetiTools commit Worker CI tests against. CI runs `.github/scripts/tools-pin.sh apply`,

@@ -8,13 +8,20 @@ as it is on disk, and the goals after it. Exit 0 with goals, 1 when there are no
 holds no tactic, or the request failed), 2 on a usage or session error.
 """
 
+import importlib.util
 import os
-import pwd
 import sys
 from pathlib import Path
 
-LEANBOOST_SRC = Path(os.environ.get("LEANBOOST_SRC") or Path(pwd.getpwuid(os.getuid()).pw_dir) / "repos/misc/leanboost/src")
+LEANBOOST_SRC = os.environ.get("LEANBOOST_SRC")  # a leanboost source tree to run instead of the installed release
 TIMEOUT = float(os.environ.get("LEANMR_GOALS_TIMEOUT", "300"))
+
+
+def leanboost_there() -> bool:
+    """The source tree LEANBOOST_SRC names, when set, holds leanboost; otherwise the worker installs its release."""
+    if LEANBOOST_SRC:
+        return (Path(LEANBOOST_SRC) / "leanboost" / "session.py").is_file()
+    return importlib.util.find_spec("leanboost") is not None
 
 
 def show(title: str, goals: list[str]) -> None:
@@ -34,10 +41,11 @@ def main(argv: list[str]) -> int:
         print(f"leanmr-goals: no such file: {argv[0]}", file=sys.stderr)
         return 2
     sessions = os.environ.get("LEANMR_SESSION_DIR")
-    if not sessions or not (LEANBOOST_SRC / "leanboost" / "session.py").is_file():
+    if not sessions or not leanboost_there():
         print("leanmr-goals: no live session in this round", file=sys.stderr)
         return 2
-    sys.path.insert(0, str(LEANBOOST_SRC))
+    if LEANBOOST_SRC:
+        sys.path.insert(0, LEANBOOST_SRC)
     from leanboost.session import session_rpc
 
     req = {"op": "goals", "file_path": str(file), "line": int(argv[1]),

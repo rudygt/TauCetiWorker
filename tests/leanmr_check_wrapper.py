@@ -7,6 +7,7 @@ scripted stand-in on the session socket; leanboost's own client code runs unchan
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import importlib.util
 import json
 import os
 import shutil
@@ -20,7 +21,13 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-LEANBOOST_SRC = Path(os.environ.get("LEANBOOST_SRC") or Path.home() / "repos/misc/leanboost/src")
+# The leanboost release the worker installs, or the source tree LEANBOOST_SRC names instead (as the script).
+LEANBOOST_SRC = os.environ.get("LEANBOOST_SRC")
+HAS_LEANBOOST = (
+    (Path(LEANBOOST_SRC) / "leanboost" / "check.py").is_file()
+    if LEANBOOST_SRC
+    else importlib.util.find_spec("leanboost") is not None
+)
 
 
 def diagnostics(text: str, breaks: bool) -> list[dict]:
@@ -97,8 +104,8 @@ class FakeDaemon:
 
 class TestLeanmrCheckWrapper(unittest.TestCase):
     def setUp(self) -> None:
-        if not (LEANBOOST_SRC / "leanboost" / "check.py").is_file():
-            self.skipTest("leanboost source with check.py needed (LEANBOOST_SRC)")
+        if not HAS_LEANBOOST:
+            self.skipTest("leanboost needed: the worker's dependency, or a source tree in LEANBOOST_SRC")
         self.tmp = Path(tempfile.mkdtemp(prefix="test-leanmr-check-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         (self.tmp / "sessions").mkdir()
@@ -127,7 +134,6 @@ class TestLeanmrCheckWrapper(unittest.TestCase):
     def run_check(self, *args, **env):
         environ = dict(
             os.environ,
-            LEANBOOST_SRC=str(LEANBOOST_SRC),
             LEANMR_SESSION_DIR=str(self.tmp / "sessions"),
             LEANMR_ROOT=str(self.tmp),
             LEANMR_LEMMA_DB=str(self.tmp / "store.sqlite"),

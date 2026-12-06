@@ -17,6 +17,7 @@ LEANMR_CHECK_FIX=0 turns this off). An unknown identifier or constant gets the c
 TauCeti theorem names from the machine-wide lemma store.
 """
 
+import importlib.util
 import os
 import pwd
 import subprocess
@@ -24,10 +25,17 @@ import sys
 from pathlib import Path
 
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-LEANBOOST_SRC = Path(os.environ.get("LEANBOOST_SRC") or HOME / "repos/misc/leanboost/src")
+LEANBOOST_SRC = os.environ.get("LEANBOOST_SRC")  # a leanboost source tree to run instead of the installed release
 TIMEOUT = os.environ.get("LEANMR_CHECK_TIMEOUT", "600")
 LEMMA_DB = os.environ.get("LEANMR_LEMMA_DB") or str(HOME / ".local/share/leanmr/lemma-store/store.sqlite")
 UNCHECKED = 3  # `leanboost-session check`: no running session, or it could not check a file at all
+
+
+def leanboost_there() -> bool:
+    """The source tree LEANBOOST_SRC names, when set, holds leanboost; otherwise the worker installs its release."""
+    if LEANBOOST_SRC:
+        return (Path(LEANBOOST_SRC) / "leanboost" / "session.py").is_file()
+    return importlib.util.find_spec("leanboost") is not None
 
 
 def relative(root: Path, file: Path) -> str:
@@ -56,9 +64,9 @@ def main(argv: list[str]) -> int:
         print(f"leanmr-check: no such file: {', '.join(missing)}", file=sys.stderr)
         return 2
     sessions = os.environ.get("LEANMR_SESSION_DIR")
-    if not sessions or not (LEANBOOST_SRC / "leanboost" / "check.py").is_file():
+    if not sessions or not leanboost_there():
         return fallback(root, files, "no live session")
-    env = {**os.environ, "PYTHONPATH": str(LEANBOOST_SRC), "LEANBOOST_LEMMA_DB": LEMMA_DB}
+    env = {**os.environ, **({"PYTHONPATH": LEANBOOST_SRC} if LEANBOOST_SRC else {}), "LEANBOOST_LEMMA_DB": LEMMA_DB}
     command = [sys.executable, "-m", "leanboost.session", "check", "--session-dir", sessions, "--root", str(root),
                "--timeout", TIMEOUT, "--no-start", "--fix" if fix else "--no-fix", *map(str, files)]
     rc = subprocess.call(command, env=env, cwd=root)

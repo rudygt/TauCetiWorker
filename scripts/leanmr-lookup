@@ -18,6 +18,7 @@ earlier rounds' theorems) for declarations the index does not have.
 Prints `package  declaration  module`, Lean and Mathlib first. Exit 0: found, 1: none, 2: error.
 """
 
+import importlib.util
 import os
 import pwd
 import subprocess
@@ -25,25 +26,33 @@ import sys
 from pathlib import Path
 
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
-LEANBOOST_SRC = Path(os.environ.get("LEANBOOST_SRC") or HOME / "repos/misc/leanboost/src")
+LEANBOOST_SRC = os.environ.get("LEANBOOST_SRC")  # a leanboost source tree to run instead of the installed release
 LEANMR_SRC = Path(os.environ.get("LEANMR_SRC") or HOME / "repos/misc/leanmr/src")
 STORE = Path(os.environ.get("LEANMR_LEMMA_DB") or HOME / ".local/share/leanmr/lemma-store/store.sqlite")
+
+
+def leanboost_there() -> bool:
+    """The source tree LEANBOOST_SRC names, when set, holds leanboost; otherwise the worker installs its release."""
+    if LEANBOOST_SRC:
+        return (Path(LEANBOOST_SRC) / "leanboost" / "session.py").is_file()
+    return importlib.util.find_spec("leanboost") is not None
 
 
 def main(argv: list[str]) -> int:
     if not argv or any(a in ("-h", "--help") for a in argv):
         print(__doc__.strip())
         return 0 if argv else 2
-    if (LEANBOOST_SRC / "leanboost" / "lemmas.py").is_file():
+    if leanboost_there():
         root = Path(os.environ.get("LEANMR_ROOT") or os.getcwd()).resolve()
-        env = {**os.environ, "PYTHONPATH": str(LEANBOOST_SRC)}
+        env = {**os.environ, **({"PYTHONPATH": LEANBOOST_SRC} if LEANBOOST_SRC else {})}
         if sessions := os.environ.get("LEANMR_SESSION_DIR"):
             env["LEANBOOST_SESSION_DIR"] = sessions  # the round's warm session elaborates the statement
         store = ["--catalog", str(STORE)] if STORE.is_file() else []
         command = [sys.executable, "-m", "leanboost.lemmas", "lookup", "--checkout", str(root), *store, *argv]
         return subprocess.call(command, env=env)
     if not (LEANMR_SRC / "leanmr" / "lemma_store.py").is_file():
-        print(f"leanmr-lookup: neither leanboost ({LEANBOOST_SRC}) nor LeanMR ({LEANMR_SRC}) is there", file=sys.stderr)
+        print(f"leanmr-lookup: neither leanboost ({LEANBOOST_SRC or 'not installed'}) nor LeanMR ({LEANMR_SRC}) is there",
+              file=sys.stderr)
         return 2
     sys.path.insert(0, str(LEANMR_SRC))
     from leanmr.lemma_store import main as lemma_store

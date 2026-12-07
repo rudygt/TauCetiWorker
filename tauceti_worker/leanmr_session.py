@@ -32,15 +32,45 @@ from .shared_mathlib import lease_fds
 ENABLE = "TAUCETI_LEANMR"
 SESSION = "LEANMR_SESSION_DIR"
 ROOT = "LEANMR_ROOT"
+NO_START = "LEANBOOST_SESSION_NO_START"
 READY_SECONDS = 60.0
 INDEX_SECONDS = 900.0  # a checkout's first index; later rounds rescan only what was rebuilt
 STOP_SECONDS = 15.0
 STALE_SECONDS = 7 * 3600  # longer than a round may run
 SOCKET = "session.sock"
+REMOTE_ENV_KEYS = (
+    "LEANBOOST_ENGINE",
+    "LEANBOOST_REMOTE",
+    "LEANBOOST_REMOTE_SSH",
+    "LEANBOOST_REMOTE_BACKEND",
+    "LEANBOOST_REMOTE_DIR",
+    "LEANBOOST_REMOTE_TOKEN",
+    "TAUCETI_LEANBOOST_REMOTE",
+    "TAUCETI_LEANBOOST_REMOTE_SSH",
+    "TAUCETI_LEANBOOST_REMOTE_BACKEND",
+    "TAUCETI_LEANBOOST_REMOTE_DIR",
+    "TAUCETI_LEANBOOST_REMOTE_TOKEN",
+)
 
 
 def enabled(env) -> bool:
     return env.get(ENABLE) == "1"
+
+
+def remote_env(env=os.environ) -> dict[str, str]:
+    """Remote leanboost engine settings for the session daemon only (never passed to the agent).
+
+    Configured by `TAUCETI_LEANBOOST_REMOTE` (or `LEANBOOST_REMOTE`), with optional `*_SSH`,
+    `*_BACKEND`, `*_DIR`, and `*_TOKEN` overrides. Empty when remote execution is not enabled."""
+    target = (env.get("TAUCETI_LEANBOOST_REMOTE") or env.get("LEANBOOST_REMOTE") or "").strip()
+    if not target:
+        return {}
+    out = {"LEANBOOST_ENGINE": "remote", "LEANBOOST_REMOTE": target}
+    for suffix in ("SSH", "BACKEND", "DIR", "TOKEN"):
+        val = (env.get(f"TAUCETI_LEANBOOST_REMOTE_{suffix}") or env.get(f"LEANBOOST_REMOTE_{suffix}") or "").strip()
+        if val:
+            out[f"LEANBOOST_REMOTE_{suffix}"] = val
+    return out
 
 
 def _login_home() -> Path:
@@ -215,13 +245,16 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
     lives, the agent mounts the view itself. The daemon is stopped before the caller's round-end
     relink, which needs a quiescent checkout."""
     view = list(prefix or [])
+    remote = remote_env(env)
+    for key in REMOTE_ENV_KEYS:
+        env.pop(key, None)
     leanboost = leanboost_env(env)
     if not (enabled(env) and view and leanboost is not None):
         yield lambda: view
         return
     sessions = _fresh_session_dir(Path(env["TAUCETI_VERIFY_STATE"]))
     daemon_log = logdir / "leanmr-session.log"
-    preload = native(env, log)
+    preload = None if remote else native(env, log)
     serve = [
         sys.executable,
         "-m",
@@ -240,9 +273,11 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
             cwd=cwd,
             # The agent must not act on leanboost's `leanboost-session native` hint: Mathlib is the
             # shared read-only build, and its native code comes from leanmr/native_mathlib.py.
+            # Remote SSH settings stay strictly on the daemon process and are scrubbed from `env`.
             env={
                 **env,
                 **leanboost,
+                **remote,
                 "LEANBOOST_NATIVE_HINT": "0",
                 **({"LEANBOOST_NATIVE_PRELOAD": preload} if preload else {}),
             },
@@ -254,7 +289,7 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         )
 
     def leave():
-        for key in (SESSION, ROOT):
+        for key in (SESSION, ROOT, NO_START):
             env.pop(key, None)
         _stop(proc, sessions)
 
@@ -286,8 +321,9 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
             leave()
             return view
 
-        env.update({SESSION: str(sessions), ROOT: str(cwd)})
-        log(f"leanmr: session ready ({sessions}); the agent joins its mount namespace")
+        env.update({SESSION: str(sessions), ROOT: str(cwd), NO_START: "1"})
+        where = f"{sessions}; remote={remote['LEANBOOST_REMOTE']}" if remote else str(sessions)
+        log(f"leanmr: session ready ({where}); the agent joins its mount namespace")
         index_lemmas(joined, cwd, {**env, **leanboost}, logdir, log)
         yield agent_prefix
     finally:

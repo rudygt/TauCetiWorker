@@ -38,6 +38,9 @@ from pathlib import Path
 args = sys.argv[1:]
 sessions, root = Path(args[args.index("--session-dir") + 1]), Path(args[args.index("--root") + 1])
 (root / "pid").write_text(str(os.getpid()))
+(root / "daemon-env.json").write_text(
+    json.dumps({k: v for k, v in os.environ.items() if "LEANBOOST" in k})
+)
 (root / "target/from-daemon").write_text("daemon\n")
 if os.environ.get("STUB_SILENT") == "1":
     time.sleep(600)
@@ -182,6 +185,46 @@ class LeanMRSessionMount(unittest.TestCase):
             child = int((self.root / "index-child").read_text())
             self.assertTrue(gone(child, seconds=5.0))
         self.assertTrue(any("not updated within 2s" in line for line in self.logs))
+
+    def test_remote_env_reaches_daemon_only_is_scrubbed_from_agent_and_skips_local_native(self):
+        self.env.update(
+            {
+                "TAUCETI_LEANBOOST_REMOTE": "worker@example.invalid",
+                "TAUCETI_LEANBOOST_REMOTE_SSH": "ssh -i /nonexistent/key",
+                "TAUCETI_LEANBOOST_REMOTE_BACKEND": "firecracker",
+                "TAUCETI_SHARED_MATHLIB_KEY": "a" * 64,
+            }
+        )
+        with patch.object(leanmr_session, "native", side_effect=AssertionError("local native must be skipped")):
+            with self.session() as agent_prefix:
+                daemon_env = json.loads((self.root / "daemon-env.json").read_text())
+                self.assertEqual(daemon_env.get("LEANBOOST_ENGINE"), "remote")
+                self.assertEqual(daemon_env.get("LEANBOOST_REMOTE"), "worker@example.invalid")
+                self.assertEqual(daemon_env.get("LEANBOOST_REMOTE_SSH"), "ssh -i /nonexistent/key")
+                self.assertEqual(daemon_env.get("LEANBOOST_REMOTE_BACKEND"), "firecracker")
+                for key in leanmr_session.REMOTE_ENV_KEYS:
+                    self.assertNotIn(key, self.env)
+                self.assertEqual(self.env.get(leanmr_session.NO_START), "1")
+                run = self.agent(
+                    agent_prefix(),
+                    "python3 -c 'import os, json; print(json.dumps({k: v for k, v in os.environ.items() if \"REMOTE\" in k or k in (\"LEANBOOST_ENGINE\", \"LEANBOOST_SESSION_NO_START\")}))'",
+                )
+                self.assertEqual(run.returncode, 0, run.stderr)
+                agent_remote = json.loads(run.stdout)
+                for key in leanmr_session.REMOTE_ENV_KEYS:
+                    self.assertNotIn(key, agent_remote)
+                self.assertEqual(agent_remote.get("LEANBOOST_SESSION_NO_START"), "1")
+        self.assertNotIn(leanmr_session.NO_START, self.env)
+        self.assertTrue(any("remote=worker@example.invalid" in line for line in self.logs))
+
+    def test_remote_env_is_scrubbed_even_when_leanmr_is_disabled(self):
+        self.env["TAUCETI_LEANMR"] = "0"
+        self.env["TAUCETI_LEANBOOST_REMOTE"] = "worker@example.invalid"
+        self.env["TAUCETI_LEANBOOST_REMOTE_SSH"] = "ssh -i /nonexistent/key"
+        with self.session() as agent_prefix:
+            self.assertEqual(agent_prefix(), self.view)
+            for key in leanmr_session.REMOTE_ENV_KEYS:
+                self.assertNotIn(key, self.env)
 
 
 if __name__ == "__main__":

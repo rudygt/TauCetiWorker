@@ -13,13 +13,14 @@ those modules.
 Edits Lean spells out itself are applied to the file and re-checked: unused simp arguments,
 deprecated names with their stated replacement, and character-diff hints such as `letI` → `let`.
 They are kept only if no new diagnostic appears, and each is reported (`--no-fix` or
-LEANMR_CHECK_FIX=0 turns this off). An unknown identifier or constant gets the closest Mathlib and
-TauCeti theorem names from the machine-wide lemma store.
+LEANMR_CHECK_FIX=0 turns this off). An unknown identifier or constant gets the closest Lean,
+Mathlib and TauCeti theorem names from the checkout's lemma index or the machine-wide lemma store.
 """
 
 import importlib.util
 import os
 import pwd
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -27,7 +28,7 @@ from pathlib import Path
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 LEANBOOST_SRC = os.environ.get("LEANBOOST_SRC")  # a leanboost source tree to run instead of the installed release
 TIMEOUT = os.environ.get("LEANMR_CHECK_TIMEOUT", "600")
-LEMMA_DB = os.environ.get("LEANMR_LEMMA_DB") or str(HOME / ".local/share/leanmr/lemma-store/store.sqlite")
+DEFAULT_LEMMA_DB = HOME / ".local/share/leanmr/lemma-store/store.sqlite"
 UNCHECKED = 3  # `leanboost-session check`: no running session, or it could not check a file at all
 
 
@@ -51,6 +52,35 @@ def fallback(root: Path, files: list[Path], why: str) -> int:
     return subprocess.call(["lake", "build", *modules], cwd=root)
 
 
+def _nonempty_catalog(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        try:
+            return conn.execute("SELECT 1 FROM catalog LIMIT 1").fetchone() is not None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def _lemma_db(root: Path) -> str | None:
+    """Which catalog to pass as `LEANBOOST_LEMMA_DB`, or None to let leanboost use the checkout's own.
+
+    An explicit `LEANMR_LEMMA_DB` wins when that file exists; otherwise the checkout's indexed
+    `.lake/leanboost/lemmas.sqlite` wins when populated, falling back to LeanMR's machine-wide
+    store only when that file exists."""
+    explicit = os.environ.get("LEANMR_LEMMA_DB")
+    if explicit and Path(explicit).is_file():
+        return explicit
+    if _nonempty_catalog(root / ".lake" / "leanboost" / "lemmas.sqlite"):
+        return None
+    if not explicit and DEFAULT_LEMMA_DB.is_file():
+        return str(DEFAULT_LEMMA_DB)
+    return None
+
+
 def main(argv: list[str]) -> int:
     if not argv or any(a in ("-h", "--help") for a in argv):
         print(__doc__.strip())
@@ -66,7 +96,12 @@ def main(argv: list[str]) -> int:
     sessions = os.environ.get("LEANMR_SESSION_DIR")
     if not sessions or not leanboost_there():
         return fallback(root, files, "no live session")
-    env = {**os.environ, **({"PYTHONPATH": LEANBOOST_SRC} if LEANBOOST_SRC else {}), "LEANBOOST_LEMMA_DB": LEMMA_DB}
+    lemma_db = _lemma_db(root)
+    env = {
+        **os.environ,
+        **({"PYTHONPATH": LEANBOOST_SRC} if LEANBOOST_SRC else {}),
+        **({"LEANBOOST_LEMMA_DB": lemma_db} if lemma_db else {}),
+    }
     command = [sys.executable, "-m", "leanboost.session", "check", "--session-dir", sessions, "--root", str(root),
                "--timeout", TIMEOUT, "--no-start", "--fix" if fix else "--no-fix", *map(str, files)]
     rc = subprocess.call(command, env=env, cwd=root)

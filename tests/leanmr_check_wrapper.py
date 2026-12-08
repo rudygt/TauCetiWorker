@@ -7,6 +7,7 @@ scripted stand-in on the session socket; leanboost's own client code runs unchan
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 # The leanboost release the worker installs, or the source tree LEANBOOST_SRC names instead (as the script).
@@ -132,15 +134,19 @@ class TestLeanmrCheckWrapper(unittest.TestCase):
         self.file.write_text(self.original, encoding="utf-8")
 
     def run_check(self, *args, **env):
-        environ = dict(
-            os.environ,
-            LEANMR_SESSION_DIR=str(self.tmp / "sessions"),
-            LEANMR_ROOT=str(self.tmp),
-            LEANMR_LEMMA_DB=str(self.tmp / "store.sqlite"),
-            PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
-            LAKE_LOG=str(self.tmp / "lake.log"),
-            **env,
-        )
+        environ = {
+            **os.environ,
+            "LEANMR_SESSION_DIR": str(self.tmp / "sessions"),
+            "LEANMR_ROOT": str(self.tmp),
+            "LEANMR_LEMMA_DB": str(self.tmp / "store.sqlite"),
+            "PATH": f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            "LAKE_LOG": str(self.tmp / "lake.log"),
+        }
+        for key, value in env.items():
+            if value is None:
+                environ.pop(key, None)
+            else:
+                environ[key] = value
         return subprocess.run(
             [sys.executable, ROOT / "scripts/leanmr-check", *args, str(self.file)],
             capture_output=True,
@@ -191,6 +197,46 @@ class TestLeanmrCheckWrapper(unittest.TestCase):
         self.assertIn("no running session", out.stderr)
         self.assertEqual(self.lake_calls(), ["lake build Fix"])
         self.assertEqual(self.daemon.checks, 0)
+
+    def test_unknown_names_use_checkouts_leanboost_catalog_without_leanmr_store(self) -> None:
+        checkout_db = self.tmp / ".lake" / "leanboost" / "lemmas.sqlite"
+        checkout_db.parent.mkdir(parents=True)
+        conn = sqlite3.connect(checkout_db)
+        conn.execute("CREATE TABLE catalog (decl_name TEXT, module TEXT, source_pkg TEXT, kind TEXT)")
+        conn.execute("INSERT INTO catalog VALUES ('continuous_subtypeVal', 'From.Checkout', 'mathlib', 'user')")
+        conn.commit()
+        conn.close()
+        for override in (str(self.tmp / "missing-store.sqlite"), None):
+            out = self.run_check(LEANMR_LEMMA_DB=override)
+            self.assertEqual(out.returncode, 1, out.stderr)
+            self.assertIn("did you mean `continuous_subtypeVal` (From.Checkout)", out.stdout)
+
+    def test_unknown_names_fall_back_to_leanmr_store_when_checkout_catalog_is_empty(self) -> None:
+        checkout_db = self.tmp / ".lake" / "leanboost" / "lemmas.sqlite"
+        checkout_db.parent.mkdir(parents=True)
+        conn = sqlite3.connect(checkout_db)
+        conn.execute("CREATE TABLE catalog (decl_name TEXT, module TEXT, source_pkg TEXT, kind TEXT)")
+        conn.commit()
+        conn.close()
+        loader = importlib.machinery.SourceFileLoader("leanmr_check_script", str(ROOT / "scripts/leanmr-check"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        default_store = self.tmp / "store.sqlite"
+        with (
+            patch.object(mod, "DEFAULT_LEMMA_DB", default_store),
+            patch.dict(os.environ, {}, clear=False),
+        ):
+            os.environ.pop("LEANMR_LEMMA_DB", None)
+            self.assertEqual(mod._lemma_db(self.tmp), str(default_store))
+            conn = sqlite3.connect(checkout_db)
+            conn.execute("INSERT INTO catalog VALUES ('continuous_subtypeVal', 'From.Checkout', 'mathlib', 'user')")
+            conn.commit()
+            conn.close()
+            self.assertIsNone(mod._lemma_db(self.tmp))
+            with patch.object(mod, "DEFAULT_LEMMA_DB", self.tmp / "nonexistent.sqlite"):
+                checkout_db.unlink()
+                self.assertIsNone(mod._lemma_db(self.tmp))
 
 
 if __name__ == "__main__":

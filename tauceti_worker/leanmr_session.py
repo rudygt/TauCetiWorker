@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import json
+import math
 import os
 import pwd
 import shutil
@@ -34,7 +35,7 @@ SESSION = "LEANMR_SESSION_DIR"
 ROOT = "LEANMR_ROOT"
 NO_START = "LEANBOOST_SESSION_NO_START"
 READY_SECONDS = 60.0
-INDEX_SECONDS = 900.0  # a checkout's first index; later rounds rescan only what was rebuilt
+INDEX_SECONDS = 1800.0  # a checkout's first index on a slower host; later rounds rescan only what was rebuilt
 STOP_SECONDS = 15.0
 STALE_SECONDS = 7 * 3600  # longer than a round may run
 SOCKET = "session.sock"
@@ -91,10 +92,22 @@ def leanboost_env(env=os.environ) -> dict[str, str] | None:
     return {} if importlib.util.find_spec("leanboost") else None
 
 
-def native(env, log=print) -> str | None:
+def _index_timeout(env) -> float:
+    raw = (env.get("TAUCETI_LEANMR_INDEX_TIMEOUT") or "").strip()
+    if raw:
+        try:
+            value = float(raw)
+            if math.isfinite(value) and value > 0:
+                return value
+        except ValueError:
+            pass
+    return INDEX_SECONDS
+
+
+def native(env, log=print, *, start_background: bool = True) -> str | None:
     """The preload list of native Mathlib built for this round's Mathlib (`leanmr/native_mathlib.py`).
-    Without one, a detached low-priority build starts, for later rounds; this round runs interpreted.
-    leanboost on its own only finds a `lake build Mathlib:shared`."""
+    Without one, a detached low-priority build starts when ``start_background`` is true, for later
+    rounds; this round runs interpreted. leanboost on its own only finds a `lake build Mathlib:shared`."""
     key = env.get("TAUCETI_SHARED_MATHLIB_KEY")
     if not key or env.get("LEANBOOST_NATIVE_PRELOAD"):
         return None
@@ -107,6 +120,8 @@ def native(env, log=print) -> str | None:
     where = native_mathlib.build_log(key, env)
     status = native_mathlib.state(key, env)
     if status == "missing":
+        if not start_background:
+            return None
         try:
             native_mathlib.start_background(key, shared_mathlib.layout(shared_mathlib.root(env)), env)
             status = f"is being built in the background ({where})"
@@ -119,6 +134,23 @@ def native(env, log=print) -> str | None:
         status = f"failed to build (see {where}); a round retries {hours} h after the failure"
     log(f"leanmr: no native Mathlib for {key[:12]} yet: it {status}; this round runs interpreted")
     return None
+
+
+def _start_native_background(env, log=print) -> None:
+    """Start a missing native Mathlib build after synchronous startup work (such as lemma indexing)
+    finishes, so background C compilation does not starve the round's first index."""
+    key = env.get("TAUCETI_SHARED_MATHLIB_KEY")
+    if not key or env.get("LEANBOOST_NATIVE_PRELOAD") or native_mathlib.disabled(env):
+        return
+    if native_mathlib.state(key, env) != "missing":
+        return
+    where = native_mathlib.build_log(key, env)
+    try:
+        native_mathlib.start_background(key, shared_mathlib.layout(shared_mathlib.root(env)), env)
+        status = f"is being built in the background ({where})"
+    except OSError as error:
+        status = f"could not start building ({error})"
+    log(f"leanmr: no native Mathlib for {key[:12]} yet: it {status}; this round runs interpreted")
 
 
 def _fresh_session_dir(state: Path) -> Path:
@@ -195,10 +227,11 @@ def _stop(proc: subprocess.Popen, sessions: Path) -> None:
 
 def index_lemmas(prefix: list[str], cwd: Path, env: dict, logdir: Path, log=print) -> None:
     """Bring leanboost's lemma index of the checkout up to date for `leanmr-lookup`: Lean, Mathlib and
-    the TauCeti modules built here. About a second when nothing was rebuilt; a few minutes for a
+    the TauCeti modules built here. About a second when nothing was rebuilt; several minutes for a
     checkout's first index. It runs in the daemon's mount, and nothing it starts outlives it. Never
     fails the round: `leanmr-lookup` then searches the index as it was."""
     command = [*prefix, sys.executable, "-m", "leanboost.lemmas", "index", "--checkout", str(cwd), "--json"]
+    timeout = _index_timeout(env)
     started = time.monotonic()
     with (logdir / "leanboost-index.log").open("w") as output:
         proc = subprocess.Popen(
@@ -212,13 +245,22 @@ def index_lemmas(prefix: list[str], cwd: Path, env: dict, logdir: Path, log=prin
             start_new_session=True,
         )
         try:
-            out, _ = proc.communicate(timeout=INDEX_SECONDS)
+            out, _ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
-            log(f"leanmr: lemma index not updated within {INDEX_SECONDS:.0f}s; leanmr-lookup uses the index as it was")
+            output.write(f"timed out after {timeout:.0f}s\n")
+            log(f"leanmr: lemma index not updated within {timeout:.0f}s; leanmr-lookup uses the index as it was")
             return
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            raise
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
         output.write(out)
     try:
         report = json.loads(out.strip().splitlines()[-1]) if proc.returncode == 0 else None
@@ -254,7 +296,7 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         return
     sessions = _fresh_session_dir(Path(env["TAUCETI_VERIFY_STATE"]))
     daemon_log = logdir / "leanmr-session.log"
-    preload = None if remote else native(env, log)
+    preload = None if remote else native(env, log, start_background=False)
     serve = [
         sys.executable,
         "-m",
@@ -309,6 +351,8 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
             reason = "has no mount namespace the agent can join" if ready else "did not start"
             log(f"leanmr: session {reason}; agents fall back to lake build (see {daemon_log})")
             leave()
+            if not remote and preload is None:
+                _start_native_background(env, log)
             yield lambda: view
             return
         joined = ["nsenter", "-t", str(inside), "-U", "-m", "--preserve-credentials", "--", "env", "-C", str(cwd)]
@@ -325,6 +369,8 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         where = f"{sessions}; remote={remote['LEANBOOST_REMOTE']}" if remote else str(sessions)
         log(f"leanmr: session ready ({where}); the agent joins its mount namespace")
         index_lemmas(joined, cwd, {**env, **leanboost}, logdir, log)
+        if not remote and preload is None:
+            _start_native_background(env, log)
         yield agent_prefix
     finally:
         leave()

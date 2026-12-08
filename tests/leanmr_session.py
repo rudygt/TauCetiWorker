@@ -185,6 +185,51 @@ class LeanMRSessionMount(unittest.TestCase):
             child = int((self.root / "index-child").read_text())
             self.assertTrue(gone(child, seconds=5.0))
         self.assertTrue(any("not updated within 2s" in line for line in self.logs))
+        self.assertIn("timed out after 2s", (self.root / "logs/leanboost-index.log").read_text())
+
+    def test_index_timeout_env_override_controls_the_cap(self):
+        self.env["STUB_INDEX"] = "hang"
+        self.env["TAUCETI_LEANMR_INDEX_TIMEOUT"] = "1.5"
+        with self.session() as agent_prefix:
+            self.assertNotEqual(agent_prefix(), self.view)
+            child = int((self.root / "index-child").read_text())
+            self.assertTrue(gone(child, seconds=5.0))
+        self.assertTrue(any("not updated within 2s" in line for line in self.logs))
+
+    def test_missing_native_mathlib_background_build_waits_until_lemma_index_finishes(self):
+        self.env["TAUCETI_SHARED_MATHLIB_KEY"] = "b" * 64
+        order = []
+
+        def fake_start_background(key, layout, env):
+            self.assertTrue((self.root / "indexed").is_file(), "background build started before lemma index finished")
+            order.append(("native-bg", key))
+
+        with (
+            patch.object(leanmr_session.native_mathlib, "disabled", return_value=None),
+            patch.object(leanmr_session.native_mathlib, "preload", return_value=None),
+            patch.object(leanmr_session.native_mathlib, "state", return_value="missing"),
+            patch.object(leanmr_session.native_mathlib, "start_background", side_effect=fake_start_background),
+            self.session() as agent_prefix,
+        ):
+            self.assertNotEqual(agent_prefix(), self.view)
+        self.assertEqual(order, [("native-bg", "b" * 64)])
+        self.assertEqual(sum("being built in the background" in line for line in self.logs), 1)
+        daemon_env = json.loads((self.root / "daemon-env.json").read_text())
+        self.assertNotIn("LEANBOOST_NATIVE_PRELOAD", daemon_env)
+
+    def test_already_built_native_mathlib_still_preloads_the_daemon(self):
+        self.env["TAUCETI_SHARED_MATHLIB_KEY"] = "c" * 64
+        with (
+            patch.object(leanmr_session.native_mathlib, "disabled", return_value=None),
+            patch.object(leanmr_session.native_mathlib, "preload", return_value="/fake/libMathlib.so"),
+            patch.object(leanmr_session.native_mathlib, "start_background") as start_bg,
+            self.session() as agent_prefix,
+        ):
+            self.assertNotEqual(agent_prefix(), self.view)
+        start_bg.assert_not_called()
+        daemon_env = json.loads((self.root / "daemon-env.json").read_text())
+        self.assertEqual(daemon_env.get("LEANBOOST_NATIVE_PRELOAD"), "/fake/libMathlib.so")
+        self.assertTrue(any("native Mathlib loaded" in line for line in self.logs))
 
     def test_remote_env_reaches_daemon_only_is_scrubbed_from_agent_and_skips_local_native(self):
         self.env.update(
@@ -207,7 +252,7 @@ class LeanMRSessionMount(unittest.TestCase):
                 self.assertEqual(self.env.get(leanmr_session.NO_START), "1")
                 run = self.agent(
                     agent_prefix(),
-                    "python3 -c 'import os, json; print(json.dumps({k: v for k, v in os.environ.items() if \"REMOTE\" in k or k in (\"LEANBOOST_ENGINE\", \"LEANBOOST_SESSION_NO_START\")}))'",
+                    'python3 -c \'import os, json; print(json.dumps({k: v for k, v in os.environ.items() if "REMOTE" in k or k in ("LEANBOOST_ENGINE", "LEANBOOST_SESSION_NO_START")}))\'',
                 )
                 self.assertEqual(run.returncode, 0, run.stderr)
                 agent_remote = json.loads(run.stdout)

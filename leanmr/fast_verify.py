@@ -520,6 +520,57 @@ def _expand_wave(
     return pub_wave, boundary
 
 
+def _inert_cutoff(ctx: Context, affected: list[str]) -> bool:
+    """Home-layer interface-preserving cutoff: True iff the importer waves can be safely skipped.
+
+    A change cannot affect importers when every modified existing module only ADDS declarations and
+    touches no exported environment-extension entry (leanboost.interface: no removed/changed line and
+    no added @[simp]/instance/notation/macro/attribute/deriving). Then the whole importer closure is
+    rebuilt for nothing, so we build only the changed+new modules and skip it. New files have no base
+    importers (safe by construction); a deletion is never skippable. Logs the verdict either way.
+
+    Mode (env LEANMR_VERIFY_INERT_CUTOFF, default "on"): "on" skips importers on a preserving verdict,
+    "shadow" only logs, "off" disables. No-restart kill switch: create ~/.leanmr-no-inert-cutoff.
+    FAIL-CLOSED: any error returns False (build the full closure) -- a skip is only ever taken on a
+    positive, error-free verdict.
+    """
+    mode = (ctx.env.get("LEANMR_VERIFY_INERT_CUTOFF") or "on").strip().lower()
+    if os.path.exists(os.path.expanduser("~/.leanmr-no-inert-cutoff")):
+        mode = "off"
+    if mode == "off":
+        return False
+    try:
+        from leanboost.interface import change_interface_delta
+
+        existing = [m for m in ctx.modules if module_path(m) in ctx.base_paths]
+        new_files = [m for m in ctx.modules if module_path(m) not in ctx.base_paths]
+        mods = {}
+        for m in existing:
+            p = module_path(m)
+            base_src = ctx.git("show", f"{ctx.merge_base}:{p}").decode("utf-8", "replace")
+            new_src = (ctx.root / p).read_text(encoding="utf-8", errors="replace")
+            mods[m] = (base_src, new_src)
+        verdict = change_interface_delta(mods)
+        inert = (not verdict.changed) and not ctx.deleted
+        importers = max(len(affected) - len(ctx.modules), 0)
+        tag = "" if mode == "on" else "(shadow)"
+        if inert:
+            verb = "skip" if mode == "on" else "would skip"
+            print(f"inert-cutoff{tag}: INERT -- {verb} ~{importers} importer module(s); "
+                  f"build only {len(ctx.modules)} changed+new (existing={len(existing)}, new={len(new_files)})",
+                  flush=True)
+        else:
+            if ctx.deleted:
+                why = f"deletion of {len(ctx.deleted)} module(s)"
+            else:
+                why = "; ".join(f"{m}: {v.reason()}" for m, v in verdict.per_module.items() if v.changed)
+            print(f"inert-cutoff{tag}: non-inert ({importers} importers would still build) -- {why}", flush=True)
+        return inert and mode == "on"
+    except Exception as exc:
+        print(f"inert-cutoff: skipped ({type(exc).__name__}: {exc}) -- building full closure", flush=True)
+        return False
+
+
 def build(ctx: Context) -> None:
     """Build the changed modules and affected importers using module-system wave early-cutoff.
 
@@ -530,6 +581,15 @@ def build(ctx: Context) -> None:
     """
     affected = ctx.affected_modules
     ctx.full_affected = len(affected)
+    if ctx.modules and len(affected) > len(ctx.modules) and _inert_cutoff(ctx, affected):
+        # Interface-preserving change: importers are provably unaffected -> build only changed+new,
+        # skip the whole importer closure.
+        build_env = _readonly_cache_env(ctx.env)
+        targets = ["+" + module for module in ctx.modules]
+        ctx.build_scope = len(ctx.modules)
+        ctx.build_waves = 1
+        subprocess.run(["lake", "build", "--iofail", *targets], env=build_env, check=True)
+        return
     if not affected:
         ctx.build_scope = 0
         ctx.build_waves = 0

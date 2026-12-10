@@ -4,6 +4,7 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import io
 import json
 import os
 import shutil
@@ -597,6 +598,103 @@ class TestFastVerify(unittest.TestCase):
             json.loads((cache_dir / "outputs/ro_fixture" / f"{dep_hash}.json").read_text())["data"],
             f"{ltar_hash}.ltar",
         )
+
+
+class TestInterfaceCutoff(unittest.TestCase):
+    """_inert_cutoff: skip the importer closure only on a positive, error-free preserving verdict."""
+
+    BASE = "module\n\npublic import Mathlib.Logic.Basic\n\ntheorem a : 1 = 1 := rfl\n"
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-inert-cutoff-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "TauCeti").mkdir()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.real_kill_switch_homes = fast_verify._kill_switch_homes
+        homes = patch.object(fast_verify, "_kill_switch_homes", return_value=[str(self.home)])
+        homes.start()
+        self.addCleanup(homes.stop)
+
+    def context(self, new_src: str, env: dict | None = None, deleted: list[str] | None = None):
+        (self.tmp / "TauCeti/A.lean").write_text(new_src)
+        base = {"base:TauCeti/A.lean": self.BASE.encode()}
+
+        def git(root, *args):
+            self.assertEqual(args[0], "show")
+            return base[args[1]]
+
+        selected = {"modules": ["TauCeti.A"], "changed": ["TauCeti/A.lean"], "merge_base": "base"}
+        if deleted:
+            selected["deleted"] = deleted
+        ctx = fast_verify.Context(
+            root=self.tmp,
+            policy="ordinary",
+            selected=selected,
+            official=SimpleNamespace(LEAN_ROOT="TauCeti", git=git),
+            env=env or {},
+            work=self.tmp,
+        )
+        ctx.__dict__["base_paths"] = frozenset({"TauCeti/A.lean"})
+        return ctx
+
+    def run_cutoff(self, ctx) -> tuple[bool, str]:
+        with patch("sys.stdout", new_callable=io.StringIO) as out:
+            skip = fast_verify._inert_cutoff(ctx, ["TauCeti.A", "TauCeti.B", "TauCeti.C"])
+        return skip, out.getvalue()
+
+    def test_a_new_theorem_skips_the_importers(self) -> None:
+        skip, log = self.run_cutoff(self.context(self.BASE + "\ntheorem b : 2 = 2 := rfl\n"))
+        self.assertTrue(skip)
+        self.assertIn("inert-cutoff: INERT -- skip ~2 importer module(s)", log)
+
+    def test_interface_changes_build_the_closure(self) -> None:
+        cases = {
+            "public import": self.BASE.replace("\n\ntheorem", "\npublic import Mathlib.Order.Basic\n\ntheorem"),
+            "modified instance": self.BASE + "\nnoncomputable instance : Inhabited Nat := ⟨0⟩\n",
+            "attribute": self.BASE + "\n@[norm_cast] theorem b : 2 = 2 := rfl\n",
+            "edited proof": self.BASE.replace(":= rfl", ":= by rfl"),
+        }
+        for name, src in cases.items():
+            with self.subTest(name=name):
+                skip, log = self.run_cutoff(self.context(src))
+                self.assertFalse(skip)
+                self.assertIn("inert-cutoff: non-inert", log)
+
+    def test_a_deletion_builds_the_closure(self) -> None:
+        skip, log = self.run_cutoff(self.context(self.BASE, deleted=["TauCeti.Gone"]))
+        self.assertFalse(skip)
+        self.assertIn("deletion of 1 module(s)", log)
+
+    def test_shadow_mode_only_logs(self) -> None:
+        ctx = self.context(self.BASE + "\ntheorem b : 2 = 2 := rfl\n", env={"LEANMR_VERIFY_INERT_CUTOFF": "shadow"})
+        skip, log = self.run_cutoff(ctx)
+        self.assertFalse(skip)
+        self.assertIn("inert-cutoff(shadow): INERT -- would skip", log)
+
+    def test_off_mode_and_kill_switch(self) -> None:
+        new = self.BASE + "\ntheorem b : 2 = 2 := rfl\n"
+        skip, log = self.run_cutoff(self.context(new, env={"LEANMR_VERIFY_INERT_CUTOFF": "off"}))
+        self.assertEqual((skip, log), (False, ""))
+        (self.home / ".leanmr-no-inert-cutoff").touch()
+        skip, log = self.run_cutoff(self.context(new))
+        self.assertEqual((skip, log), (False, ""))
+
+    def test_the_kill_switch_is_read_from_the_login_home(self) -> None:
+        # The verify run may get an isolated HOME; the operator touches the file in their login home.
+        import pwd
+
+        isolated = str(self.tmp / "isolated")
+        with patch.dict(os.environ, {"HOME": isolated}):
+            homes = self.real_kill_switch_homes()
+        self.assertEqual(homes, [pwd.getpwuid(os.getuid()).pw_dir, isolated])
+
+    def test_an_error_fails_closed(self) -> None:
+        ctx = self.context(self.BASE + "\ntheorem b : 2 = 2 := rfl\n")
+        ctx.official.git = lambda root, *args: (_ for _ in ()).throw(subprocess.CalledProcessError(128, "git"))
+        skip, log = self.run_cutoff(ctx)
+        self.assertFalse(skip)
+        self.assertIn("inert-cutoff: skipped (CalledProcessError", log)
 
 
 if __name__ == "__main__":

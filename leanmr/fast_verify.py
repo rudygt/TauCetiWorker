@@ -520,22 +520,36 @@ def _expand_wave(
     return pub_wave, boundary
 
 
+def _kill_switch_homes() -> list[str]:
+    """The operator's login home (from the password database) and the current HOME."""
+    homes = [os.path.expanduser("~")]
+    try:
+        import pwd
+
+        homes.insert(0, pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError):
+        pass
+    return homes
+
+
 def _inert_cutoff(ctx: Context, affected: list[str]) -> bool:
     """Home-layer interface-preserving cutoff: True iff the importer waves can be safely skipped.
 
-    A change cannot affect importers when every modified existing module only ADDS declarations and
-    touches no exported environment-extension entry (leanboost.interface: no removed/changed line and
-    no added @[simp]/instance/notation/macro/attribute/deriving). Then the whole importer closure is
-    rebuilt for nothing, so we build only the changed+new modules and skip it. New files have no base
+    A change cannot affect importers when every modified existing module preserves its public
+    interface (leanboost.interface: no removed/changed line, and every addition provably outside the
+    interface -- a complete new declaration with no global attribute, inserted between declarations,
+    that existing code does not refer to). Then the whole importer closure is rebuilt for nothing, so
+    we build only the changed+new modules and skip it. New files have no base
     importers (safe by construction); a deletion is never skippable. Logs the verdict either way.
 
     Mode (env LEANMR_VERIFY_INERT_CUTOFF, default "on"): "on" skips importers on a preserving verdict,
-    "shadow" only logs, "off" disables. No-restart kill switch: create ~/.leanmr-no-inert-cutoff.
+    "shadow" only logs, "off" disables. No-restart kill switch: create ~/.leanmr-no-inert-cutoff in the
+    operator's login home (the verify run's own HOME may be an isolated one, so both are checked).
     FAIL-CLOSED: any error returns False (build the full closure) -- a skip is only ever taken on a
     positive, error-free verdict.
     """
     mode = (ctx.env.get("LEANMR_VERIFY_INERT_CUTOFF") or "on").strip().lower()
-    if os.path.exists(os.path.expanduser("~/.leanmr-no-inert-cutoff")):
+    if any(os.path.exists(os.path.join(home, ".leanmr-no-inert-cutoff")) for home in _kill_switch_homes()):
         mode = "off"
     if mode == "off":
         return False
@@ -556,9 +570,11 @@ def _inert_cutoff(ctx: Context, affected: list[str]) -> bool:
         tag = "" if mode == "on" else "(shadow)"
         if inert:
             verb = "skip" if mode == "on" else "would skip"
-            print(f"inert-cutoff{tag}: INERT -- {verb} ~{importers} importer module(s); "
-                  f"build only {len(ctx.modules)} changed+new (existing={len(existing)}, new={len(new_files)})",
-                  flush=True)
+            print(
+                f"inert-cutoff{tag}: INERT -- {verb} ~{importers} importer module(s); "
+                f"build only {len(ctx.modules)} changed+new (existing={len(existing)}, new={len(new_files)})",
+                flush=True,
+            )
         else:
             if ctx.deleted:
                 why = f"deletion of {len(ctx.deleted)} module(s)"

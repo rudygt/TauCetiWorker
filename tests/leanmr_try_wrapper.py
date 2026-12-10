@@ -149,7 +149,35 @@ class TestLeanmrTryWrapper(unittest.TestCase):
         self.assertEqual(lines[2], "[3] proved    rfl  -- closes the goals")
         self.assertEqual(lines[3], "[4] cancelled simp  -- not run: another tactic closed the goals")
         # A tactic closed the goals: the others' goals are left out.
-        self.assertEqual(lines[4:], ["leanmr-try: `rfl` closes the goals at T.lean:2"])
+        self.assertEqual(lines[4:], ["leanmr-try: [3] `rfl` closes the goals at T.lean:2"])
+
+    def test_tactics_from_a_file(self) -> None:
+        (self.tmp / "try.txt").write_text(
+            "  exact foo\n    |>.symm\n---\n\n  constructor\n  · rfl\n  · simp\n---\n---\nrfl\n", encoding="utf-8"
+        )
+        r = self.run_try("T.lean", "2", "--tactics", "try.txt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        req = self.daemon.requests[-1]
+        self.assertEqual(req["op"], "try_many")
+        # Common indentation removed, inner indentation and newlines kept, empty blocks dropped.
+        self.assertEqual(req["tactics"], ["exact foo\n  |>.symm", "constructor\n· rfl\n· simp", "rfl"])
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[0], "[1] error     exact foo …  -- T.lean:2:8: Unknown identifier `foo`")
+        self.assertEqual(lines[-1], "leanmr-try: [3] `rfl` closes the goals at T.lean:2")
+
+    def test_one_tactic_from_a_file_uses_try(self) -> None:
+        (self.tmp / "one.txt").write_text("constructor\n", encoding="utf-8")
+        r = self.run_try("T.lean", "2", "--tactics", "one.txt", "--col", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        req = self.daemon.requests[-1]
+        self.assertEqual((req["op"], req["tactic"], req["col"]), ("try", "constructor", 2))
+
+    def test_unreadable_or_empty_tactics_file(self) -> None:
+        (self.tmp / "empty.txt").write_text("---\n\n---\n", encoding="utf-8")
+        for name in ("missing.txt", "empty.txt"):
+            with self.subTest(name=name):
+                self.assertEqual(self.run_try("T.lean", "2", "--tactics", name).returncode, 2)
+        self.assertEqual(self.daemon.requests, [])
 
     def test_no_tactic_closes_the_goals(self) -> None:
         r = self.run_try("T.lean", "2", "constructor", "slow")

@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""Try a tactic in place of the one at a line, without editing the file, in the round's session.
+"""Try tactics in place of the one at a line, without editing the file, in the round's session.
 
-usage: leanmr-try FILE.lean LINE 'TACTIC' [COL]
+usage: leanmr-try FILE.lean LINE 'TACTIC' ['TACTIC' ...] [--col COL]
+       leanmr-try FILE.lean LINE 'TACTIC' COL
 
 Runs TACTIC on the goals before the tactic at LINE (the first one on the line, or the one at COL) of
 FILE as it is on disk. Prints whether it closes those goals (a proof that closes the whole theorem
 also passes the kernel), the goals it leaves, or its errors as `file:line:col: severity: message`.
-Exit 0 when the tactic ran without errors, 1 when it failed, 2 on a usage or session error.
+Given several tactics, runs them side by side from the same goals (up to 4 at once) and stops at
+the first that closes them; prints one line per tactic and, when none closes them, the goals each
+tactic that ran without errors leaves.
+Exit 0 when a tactic ran without errors, 1 when every one failed, 2 on a usage or session error.
 """
 
 import importlib.util
@@ -15,7 +19,8 @@ import sys
 from pathlib import Path
 
 LEANBOOST_SRC = os.environ.get("LEANBOOST_SRC")  # a leanboost source tree to run instead of the installed release
-TIMEOUT = float(os.environ.get("LEANMR_TRY_TIMEOUT", "60"))
+TIMEOUT = float(os.environ.get("LEANMR_TRY_TIMEOUT", "60"))  # per tactic
+PARALLEL = 4
 
 
 def leanboost_there() -> bool:
@@ -25,30 +30,36 @@ def leanboost_there() -> bool:
     return importlib.util.find_spec("leanboost") is not None
 
 
-def main(argv: list[str]) -> int:
-    if len(argv) not in (3, 4) or any(a in ("-h", "--help") for a in argv):
-        print(__doc__.strip())
-        return 0 if any(a in ("-h", "--help") for a in argv) else 2
-    file = Path(argv[0]).resolve()
-    if not file.is_file():
-        print(f"leanmr-try: no such file: {argv[0]}", file=sys.stderr)
-        return 2
-    sessions = os.environ.get("LEANMR_SESSION_DIR")
-    if not sessions or not leanboost_there():
-        print("leanmr-try: no live session in this round", file=sys.stderr)
-        return 2
-    if LEANBOOST_SRC:
-        sys.path.insert(0, LEANBOOST_SRC)
-    from leanboost.session import session_rpc
+def parse(argv: list[str]) -> tuple[str, int, list[str], int | None] | None:
+    """FILE, LINE, the tactics and the column, or None on a usage error."""
+    args, col = list(argv), None
+    if "--col" in args:
+        i = args.index("--col")
+        if i + 1 >= len(args) or not args[i + 1].isdigit():
+            return None
+        col = int(args[i + 1])
+        del args[i : i + 2]
+    elif len(args) == 4 and args[3].isdigit():  # the one-tactic form with a trailing column
+        col = int(args.pop())
+    if len(args) < 3 or not args[1].isdigit() or not all(t.strip() for t in args[2:]):
+        return None
+    return args[0], int(args[1]), args[2:], col
 
-    req = {"op": "try", "file_path": str(file), "line": int(argv[1]), "tactic": argv[2],
-           "col": int(argv[3]) if len(argv) == 4 else None, "timeout": TIMEOUT}
-    try:
-        res = session_rpc(Path(sessions), req, TIMEOUT + 300)
-    except (OSError, ValueError) as exc:
-        print(f"leanmr-try: session unavailable ({exc})", file=sys.stderr)
-        return 2
-    rel = res.get("rel_path") or argv[0]
+
+def first_line(text: str, limit: int = 160) -> str:
+    lines = (text or "").strip().splitlines()
+    line = lines[0] if lines else ""
+    return line if len(line) <= limit else line[: limit - 1] + "…"
+
+
+def print_goals(goals: list[str], indent: str = "") -> None:
+    for i, goal in enumerate(goals, 1):
+        if len(goals) > 1:
+            print(f"{indent}--- goal {i}/{len(goals)} ---")
+        print("\n".join(indent + line for line in goal.splitlines()))
+
+
+def report_one(res: dict, rel: str) -> int:
     for d in res.get("diagnostics") or []:
         print(f"{rel}:{d['line']}:{d['col']}: {d['severity']}: {d['message']}")
     status = res.get("status")
@@ -58,10 +69,7 @@ def main(argv: list[str]) -> int:
     if status == "ok":
         goals = res.get("goals_after") or []
         print(f"leanmr-try: {len(goals)} goal(s) left")
-        for i, goal in enumerate(goals, 1):
-            if len(goals) > 1:
-                print(f"--- goal {i}/{len(goals)} ---")
-            print(goal)
+        print_goals(goals)
         return 0
     if status == "timeout":
         print(f"leanmr-try: timed out after {TIMEOUT:.0f}s", file=sys.stderr)
@@ -69,6 +77,98 @@ def main(argv: list[str]) -> int:
     reason = res.get("error") or (f"proof check: {res['proof_status']}" if res.get("proof_status") else "")
     print(f"leanmr-try: failed{': ' + reason if reason else ''}", file=sys.stderr)
     return 1
+
+
+def outcome(item: dict, rel: str) -> str:
+    """One tactic's result in a few words."""
+    status = item.get("status", "error")
+    if status == "proved":
+        return "closes the goals"
+    if status == "ok":
+        return f"{len(item.get('goals_after') or [])} goal(s) left"
+    if status == "cancelled":
+        return "not run: another tactic closed the goals"
+    if status == "timeout":
+        return f"timed out after {TIMEOUT:.0f}s"
+    errors = [d for d in item.get("diagnostics") or [] if d.get("severity") == "error"]
+    if errors:
+        d = errors[0]
+        return f"{rel}:{d['line']}:{d['col']}: {first_line(d['message'])}"
+    why = item.get("error") or (f"proof check: {item['proof_status']}" if item.get("proof_status") else "")
+    return f"failed{': ' + first_line(why) if why else ''}"
+
+
+def report_many(res: dict, rel: str) -> int:
+    results = res.get("results") or []
+    if not results:
+        for d in res.get("diagnostics") or []:
+            print(f"{rel}:{d['line']}:{d['col']}: {d['severity']}: {d['message']}")
+        print(f"leanmr-try: failed: {res.get('error') or 'no result'}", file=sys.stderr)
+        return 1
+    for item in results:
+        print(
+            f"[{item.get('index', 0) + 1}] {item.get('status', 'error'):<9} {item.get('tactic', '')}  -- {outcome(item, rel)}"
+        )
+    for item in results if res.get("status") != "proved" else []:
+        if item.get("status") != "ok":
+            continue
+        n = item.get("index", 0) + 1
+        for d in item.get("diagnostics") or []:
+            print(f"[{n}] {rel}:{d['line']}:{d['col']}: {d['severity']}: {first_line(d['message'])}")
+        print(f"--- [{n}] {item.get('tactic', '')} leaves:")
+        print_goals(item.get("goals_after") or [], "  ")
+    if res.get("status") == "proved":
+        print(f"leanmr-try: `{res.get('proved_tactic')}` closes the goals at {rel}:{res.get('line')}")
+        return 0
+    if res.get("ok"):
+        return 0
+    print("leanmr-try: no tactic ran without errors", file=sys.stderr)
+    return 1
+
+
+def main(argv: list[str]) -> int:
+    if any(a in ("-h", "--help") for a in argv):
+        print(__doc__.strip())
+        return 0
+    parsed = parse(argv)
+    if parsed is None:
+        print(__doc__.strip())
+        return 2
+    name, line, tactics, col = parsed
+    file = Path(name).resolve()
+    if not file.is_file():
+        print(f"leanmr-try: no such file: {name}", file=sys.stderr)
+        return 2
+    sessions = os.environ.get("LEANMR_SESSION_DIR")
+    if not sessions or not leanboost_there():
+        print("leanmr-try: no live session in this round", file=sys.stderr)
+        return 2
+    if LEANBOOST_SRC:
+        sys.path.insert(0, LEANBOOST_SRC)
+    from leanboost.session import session_rpc
+
+    if len(tactics) == 1:
+        req = {"op": "try", "file_path": str(file), "line": line, "tactic": tactics[0], "col": col, "timeout": TIMEOUT}
+        wait = TIMEOUT
+    else:
+        req = {
+            "op": "try_many",
+            "file_path": str(file),
+            "line": line,
+            "tactics": tactics,
+            "col": col,
+            "timeout": TIMEOUT,
+            "stop_on_proved": True,
+            "max_parallel": PARALLEL,
+        }
+        wait = TIMEOUT * -(-len(tactics) // PARALLEL)
+    try:
+        res = session_rpc(Path(sessions), req, wait + 300)
+    except (OSError, ValueError) as exc:
+        print(f"leanmr-try: session unavailable ({exc})", file=sys.stderr)
+        return 2
+    rel = res.get("rel_path") or name
+    return report_one(res, rel) if len(tactics) == 1 else report_many(res, rel)
 
 
 if __name__ == "__main__":

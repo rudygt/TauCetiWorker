@@ -100,6 +100,7 @@ RUN_STDLIB=(
   leanmr_cache_fastpath.py
   leanmr_fast_verify.py
   leanmr_check_wrapper.py
+  leanmr_try_wrapper.py
   leanmr_roadmap.py
   leanmr_session.py
   native_mathlib.py

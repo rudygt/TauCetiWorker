@@ -20,7 +20,11 @@ To work on one proof step, ask the session instead of editing and re-checking:
 and `__LEANMR_TRY__ <File.lean> <LINE> '<tactic>'` runs a tactic in place of that one, from the
 same goals, without changing the file (for example
 `__LEANMR_TRY__ TauCeti/Topology/CompactOpen.lean 42 'simp [hx]; ring'`). It prints whether the
-tactic closes those goals, the goals it leaves, or its errors at file positions. Put `sorry` where
+tactic closes those goals, the goals it leaves, or its errors at file positions. When you have
+several candidates, give them in one call
+(`__LEANMR_TRY__ TauCeti/Topology/CompactOpen.lean 42 'simp [hx]' 'omega' 'exact hx.le'`): they run
+side by side from the same goals, it stops at the first that closes them, and it prints one line per
+tactic, then the goals each one leaves if none closes them. Put `sorry` where
 a step is missing, run `__LEANMR_CHECK__` once, then use goals and try on that line. Both read the
 file as it is on disk; in the declaration you last edited and checked they answer in about a tenth
 of a second. Edit the file with the tactic that works, then run `__LEANMR_CHECK__` again.

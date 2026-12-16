@@ -271,6 +271,18 @@ class LeanMRSessionMount(unittest.TestCase):
             for key in leanmr_session.REMOTE_ENV_KEYS:
                 self.assertNotIn(key, self.env)
 
+    def test_saved_leanboost_config_is_ignored_by_daemon_and_agent(self):
+        config = self.root / "leanboost-config.toml"
+        config.write_text('engine = "remote"\n[remote]\ntarget = "worker@example.invalid"\n')
+        self.env[leanmr_session.CONFIG] = str(config)
+        with self.session() as agent_prefix:
+            daemon_env = json.loads((self.root / "daemon-env.json").read_text())
+            self.assertEqual(daemon_env.get(leanmr_session.CONFIG), os.devnull)
+            self.assertNotIn("LEANBOOST_ENGINE", daemon_env)
+            run = self.agent(agent_prefix(), 'python3 -c \'import os; print(os.environ.get("LEANBOOST_CONFIG"))\'')
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout.strip(), os.devnull)
+
 
 if __name__ == "__main__":
     unittest.main()

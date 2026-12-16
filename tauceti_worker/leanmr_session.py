@@ -34,6 +34,7 @@ ENABLE = "TAUCETI_LEANMR"
 SESSION = "LEANMR_SESSION_DIR"
 ROOT = "LEANMR_ROOT"
 NO_START = "LEANBOOST_SESSION_NO_START"
+CONFIG = "LEANBOOST_CONFIG"
 READY_SECONDS = 60.0
 INDEX_SECONDS = 1800.0  # a checkout's first index on a slower host; later rounds rescan only what was rebuilt
 STOP_SECONDS = 15.0
@@ -290,6 +291,10 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
     remote = remote_env(env)
     for key in REMOTE_ENV_KEYS:
         env.pop(key, None)
+    # leanboost >= 0.7 falls back to ~/.config/leanboost/config.toml for the engine and remote settings
+    # (`leanboost-session remote use`). A round takes them only from the variables above, so a remote saved
+    # for interactive use cannot move a local round's daemon or agent checks to it.
+    env[CONFIG] = os.devnull
     leanboost = leanboost_env(env)
     if not (enabled(env) and view and leanboost is not None):
         yield lambda: view

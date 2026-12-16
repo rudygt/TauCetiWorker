@@ -155,6 +155,8 @@ its source (`default`, `file`, `env:VARIABLE`, `hostname`) and the problems that
 | `admission_lean_root` | `TauCeti` | trusted project root, converted to the allowed Lean path prefix |
 | `admission_rubrics` | the ten standard rubrics | required review rubrics, comma separated; trusted service configuration. A rubric the pinned review policy is phasing in (`PHASED_RUBRICS`) is also required, of PRs above its cutoff for their source repository: GitHub and Forgejo number their PRs separately, so each has its own |
 | `admission_extra_files` | empty | extra allowed repository paths, comma separated, beyond the configured root file, Lake pins and bibliography |
+| `admission_signers` | `@TauCetiProject/reviewers since 2026-12-17T17:00:00Z` | whose GitHub scoreboards count: an `@org/team` (the queue App needs organization Members: read) or a comma-separated login list, either optionally followed by `since <instant>` (ISO-8601 with its offset): a scoreboard last edited before that instant counts whoever posted it. The review Apps always sign. Before the instant a failed listing blocks nothing: every board counts whoever posted it, as it would under any listing, so PRs are approved and join batches as without signers, and `/status` alerts `scoreboard signers ... not listed (approvals proceed until the rule begins ...)` with the cause (`signers.fallback` is true in the poll summary). From the instant on a failed listing leaves PRs pending; once the last listing is an hour old, approved PRs that are still waiting join no batch until the team is listed again, and none is withdrawn, and the alert says every PR waits. When the listing changes, every PR is evaluated again, waiting approvals first, and an approval joins no batch until it has been evaluated under the new listing |
+| `forgejo_admission_signers` | `@TauCetiProject/reviewers since 2026-12-17T17:00:00Z` | the same for Forgejo scoreboards, as a Forgejo team (the queue's Forgejo source account must be allowed to list its members, as an owner of the organization or a member of the team, needs no site-administrator rights and is never counted as a signer; its token needs `read:organization`; see [mixed sources](mixed-sources.md)) and with the same optional `since` clause; `forgejo_team_sync --github-team` keeps it equal to the GitHub team |
 | `bump_push_logins` | empty | GitHub logins whose Mathlib bump repairs `POST /bump-push` pushes with the App, comma separated; empty turns the route off ([bump-push.md](bump-push.md)) |
 | `[settings] insertion_age_window` | `16` | initial runtime control (plan, "Runtime controls") |
 | `[settings] repair_concurrency` | `1` | initial runtime control |
@@ -855,21 +857,26 @@ waits while `claims` has a row for the running worker with `released_at` unset. 
 counts until the controller releases it (on its next tick), because a renewal waiting for the
 controller's lock keeps it. The worker's name (for example `repair-2@tauchonki2`) is the `TAUCETI_QUEUE_WORKER` of the
 unit's running process, read from its environment, so an environment file edited since the worker
-started does not misname it; a unit with no running process has nothing to wait for. It prints the
-claims it is waiting for, checks every 60 seconds, and waits for as long as it takes unless
-`--idle-timeout SECONDS` is given, after which it exits 3 without restarting. Anything it cannot read
-counts as busy. It waits before choosing the revision, so a long wait installs origin/main as it is
-when the wait ends. Right before the restart, without holding the releases lock, it holds new
-claims: it takes an exclusive flock on `<task root>/claim-hold.lock` (a second installer for the
-same unit waits for it) and writes a token to `claim-hold.json`. The worker probes that lock in its
-serve loop immediately before every claim; while it is taken the worker claims nothing and
-`worker.json` reports state `held` with the token in `hold`. The installer restarts only once the
-running process's `worker.json` echoes its token and the queue shows no claim, so a claim made just
-before the hold landed is waited for rather than cut off, and none can start after. A unit with no
-running process needs no confirmation: a process systemd starts meanwhile runs the installed
-release and finds the hold. The hold is lifted right after the restart and ends with the
-installer's process however it exits (including `--idle-timeout`), so a killed installer leaves
-none behind. One case stays outside it: a claim request that timed out on the worker's side but
+started does not misname it; a unit with no running process has nothing to wait for. Before
+installing anything it holds new claims on the running worker's task root: it takes an exclusive
+flock on `<task root>/claim-hold.lock` (a second installer for the same unit waits for it) and
+writes a token to `claim-hold.json`. The worker probes that lock in its serve loop immediately
+before every claim; while it is taken the worker claims nothing and `worker.json` reports state
+`held` with the token in `hold`. So a worker busy with a task finishes it and takes no other, and
+the next task goes to another worker; without the hold a worker running back-to-back prepares could
+claim the next one between two checks and never be seen idle. The installer waits until the running
+process's `worker.json` echoes its token and the queue shows no claim, so a claim made just before
+the hold landed is waited for rather than cut off. It prints what it is waiting for (at most once a
+minute while nothing changes) and waits for as long as it takes unless `--idle-timeout SECONDS` is
+given, after which it exits 3 without restarting. Anything it cannot read counts as busy. It waits
+before choosing the revision, so a long wait installs origin/main as it is when the wait ends. The
+hold lasts through the handoff (the release's copy inherits the lock and adopts the token) and the
+build and host checks; right before the restart, without holding the releases lock, it checks the
+confirmation and the queue again, placing the hold there if the first pass had no running process
+to hold (a process systemd starts meanwhile runs the installed release and finds the hold, so a
+unit with no running process needs no confirmation) or moving it if the environment file names
+another task root. The hold is lifted right after the restart and ends with the installer's process
+however it exits (including `--idle-timeout`), so a killed installer leaves none behind. One case stays outside it: a claim request that timed out on the worker's side but
 that the controller commits later is a claim no process is running, so the restart cuts off no
 work; the new process releases it (`release_stale_claims`) or it expires. A worker whose
 `worker.json` has no `claim_hold` field predates holds: the installer warns and falls back to the
@@ -1053,6 +1060,11 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `stall_interval_seconds` | `900` | integer, at least 1 |
 | `critical_lean_jobs` | `32` | integer, at least 0; at most 16 (the per-build cap) turns the host-wide Lean job budget off (Repair workers below) |
 | `repair_lean_job_budget` | `48` | integer, at least 0; 0 turns the host-wide Lean job budget off |
+| `prepare_whole_library_checks` | `false` | `true` or `false`; false: a prepare's worker checks leave the whole-library lint and audit to CI (decision 395 C) |
+| `module_time_new_limit_seconds` | `300` | integer, at least 0; a prepare removes a member that adds a module slower than this, alone (decision 395 B); 0 turns the rule off |
+| `module_time_slowdown_percent` | `150` | integer, at least 0; a prepare removes a member that makes a module it changes slower than this percentage of its earlier time and by more than `module_time_slowdown_seconds`; 0 turns the rule off |
+| `module_time_slowdown_seconds` | `60` | integer, at least 0 |
+| `module_time_queue_factor_percent` | `150` | integer, at least 0; how much slower a module builds in a typical prepare than alone (measured 1.54 times, 16 Dec 2026); the prepare's times are divided by it to pick the modules measured alone; 100 or 0 takes them as they are |
 | `publication_enabled` | `false` | `true` or `false` |
 | `claim_ttl_seconds` | `900` | integer, at least 0 |
 | `dispatch_timeout_seconds` | `600` | integer, at least 0 |
@@ -1101,8 +1113,18 @@ means is in the settings table of [controller.md](controller.md); `insertion_pro
 | `repair_stall_retry_seconds` | `1800` | integer, at least 0; below 60 counts as 60 |
 | `repair_stall_retry_max_seconds` | `14400` | integer, at least 0 |
 | `head_progress_alert_seconds` | `10800` | integer, at least 0; 0 disables the head-progress alert |
+| `stalled_head_eject_releases` | `6` | integer, at least 0; releases or rejected results of an emergency head's repair (or an ordinary head's, with `stalled_head_eject_ordinary`) without an adopted result before the controller ejects it; 0 disables this rule ([escalation.md](escalation.md), "Ejecting a stalled emergency head") |
+| `stalled_head_eject_seconds` | `10800` | integer, at least 0; time without an adopted result (with at least 3 releases or rejected results) before the controller ejects an emergency head; 0 disables this rule |
+| `stalled_head_eject_ordinary` | `false` | `true` or `false`; apply the two rules above to an ordinary head: pull the member its stalled task names, else requeue the batch once ([escalation.md](escalation.md), "Pulling a stalled ordinary head") |
 | `emergency_enabled` | `false` | `true` or `false`; accept `bors emergency` requests (below, after Rebuilding the head) |
 | `emergency_evict` | `false` | `true` or `false`; let the emergency batch take the head from a running head that is neither about to land nor publishing its final oleans |
+| `bump_auto_emergency` | `false` | `true` or `false`; land the open Mathlib bump PR through the emergency lane on its own (below, "Automatic Mathlib bumps") |
+| `bump_auto_toolchain` | `false` | `true` or `false`; also land a bump that moves `lean-toolchain`; `false` lands Mathlib-only bumps |
+| `bump_auto_window_start_hour` | `14` | integer, UTC hour from which an automatic bump may start (14 UTC is 01:00 AEDT) |
+| `bump_auto_window_end_hour` | `18` | integer, UTC hour from which none may start; a window may wrap past midnight, and start = end is never |
+| `bump_auto_min_gap_seconds` | `144000` | integer, at least 0; how long after the previous automatic bump ended the next may start (40 hours) |
+| `bump_auto_max_seconds` | `14400` | integer; an automatic bump not landed this long after it started is withdrawn; 0 starts none |
+| `bump_auto_blocked` | `false` | `true` or `false`; set by the controller when an automatic bump is withdrawn or ends without landing (other than a conflict with `main` before it held the head); while `true` none starts. Set it back to `false` to resume |
 | `forgejo_placement_enabled` | `true` | `true` or `false`; `false` keeps waiting Forgejo inputs out of insertion while Forgejo is unavailable ([mixed-sources.md](mixed-sources.md), "Landing GitHub work while Forgejo is unavailable") |
 | `forgejo_recent_listing` | `true` | `true` or `false`; between full Forgejo listings, list the open Forgejo PRs updated since the last listing on every pass ([mixed-sources.md](mixed-sources.md)) |
 | `forgejo_recheck_seconds` | `21600` | integer, at least 0; a settled Forgejo PR whose listed facts are unchanged is evaluated again this long after its last attempt ([mixed-sources.md](mixed-sources.md)) |
@@ -1149,6 +1171,16 @@ diff guards the label does not lift (the new-file cap) pass; and, when a pin cha
 Apply the label after the final push, then post `bors r+`; any later push cancels the input. The
 decision records the approval as `large_refactor_approval`. Staging's build, audit, pin and scope
 checks still apply before anything lands.
+
+The controller's own automatic Mathlib bump ("Automatic Mathlib bumps") stands in for that admin
+label and `r+` on the bump App's PR. Intake keeps an approval of kind `bump_auto` only while the
+automatic bump's live record names that input and head, the PR is the bump App's and carries no hold
+label, its changed paths
+include `lake-manifest.json` and nothing outside the mathematics prefix but the Lake pins
+(`lean-toolchain` only while `bump_auto_toolchain` is on), no diff guard failed, and the live
+`check-bump.sh` verdict passes; when any of these fails, the approval is withdrawn whatever the
+scoreboard says. The decision records it as `bump_auto_approval`. Staging's checks
+still apply, including the review-size file cap (a pin bump is exempt only from the line caps).
 
 The existing approval-poll thread runs intake. Relevant authenticated webhooks persist dirty PRs
 in `admission_work` in the existing SQLite database before acknowledgment. Reads and git fetches
@@ -1378,6 +1410,26 @@ head's CI failed on a consequence of the old format; it is refused while the hea
 member carries agent edits, which a rebuild would discard. `POST /admin/retry-ci` stays the action for
 persistent infrastructure failures; automatic retries continue with capped backoff.
 
+### Pulling the PR that blocks the head: `gerat eject`
+
+When one member stops an ordinary head from landing (its repair task is given back again and again,
+or its failure cannot be repaired), a repository admin comments `gerat eject` on that PR. `gerat r-`
+cannot do this: it refuses a member of a sealed head (`sealed`). The head batch ends at once (a live
+repair claim is released and its CI run cancelled), its other members wait again in their original
+order with their approvals kept and form the next batches, and the PR's approval is withdrawn as
+`gerat r-` would; a new `gerat r+` brings it back. The reply lists the refs that keep the repair work
+so far: `refs/tauceti-queue/batches/<id>/v<version>` and the open task's latest retained
+submissions. It is refused for a PR that is not in the head, for an emergency head (use `gerat
+emergency-`, then `gerat r-`) and for a head about to land. The journal has `head-pull` and
+`head-pulled` entries naming the admin.
+
+With `uv run tauceti-queue settings set stalled_head_eject_ordinary true` the controller does the
+same by itself when the head's repair stalls without submitting anything, pulling the member the
+failure names, or requeueing the whole batch once when it names none, with an escalation each time
+([escalation.md](escalation.md), "Pulling a stalled ordinary head"). It is off by default until the
+attribution follow-ups in https://github.com/TauCetiProject/TauCetiWorker/issues/1250 are addressed; `gerat eject` works
+either way.
+
 ### Sprint mode: batching only PRs with one label
 
 For a sprint on a set of PRs (all labelled, say, `grh`), the queue can batch only those PRs:
@@ -1435,6 +1487,119 @@ it was not protected. The PR must be approved at its live head first.
 The lane is disabled until `uv run tauceti-queue settings set emergency_enabled true`; until then
 every request is refused `disabled`. `status.emergency` shows the request, what it waits for and any
 CI run still being cancelled.
+
+An emergency batch that cannot make progress (its repair claimed again and again without a
+submission, nothing landed for over an hour, no head CI run in progress) is pulled at once by any
+operator agent, without asking, once a live status read shows that batch is the head: `gerat emergency-`,
+then, once the batch has ended, `gerat r-` on its PR, checking that each took effect, keeping the repair
+work, then a report to Kim ([escalation.md](escalation.md), "Pulling a stalled head"). A stalled
+ordinary head is pulled at once the same way, with `gerat eject` on the blocking PR once the
+controller has that command and `gerat r-` until then.
+
+### Automatic Mathlib bumps
+
+TauCeti's `update.yml` keeps one Mathlib bump PR open (`bump-mathlib/<target>`, authored by the
+review App, `tauceti-review-bot[bot]`) while Fleet `bump` rounds repair it, and retargets it once its
+target is two days old. The PR practically never goes green against a `main` that lands a batch every
+hour or two, so bumps have landed only when an admin applied `large-refactor` and commented `gerat
+r+` and `gerat emergency`. With `bump_auto_emergency` on, the controller does that itself
+(`tauceti_queue/bump_auto.py`), at a quiet hour, about every two days.
+
+It starts an attempt only when all of these hold:
+
+- `bump_auto_emergency` and `emergency_enabled` are on, `bump_auto_blocked` is off, publication is on,
+  policy admission runs (not the legacy approval poller) and `bump_auto_max_seconds` is above 0;
+- the current UTC hour is in [`bump_auto_window_start_hour`, `bump_auto_window_end_hour`), by default
+  14:00 to 18:00 UTC (01:00 to 05:00 AEDT);
+- the previous automatic attempt ended at least `bump_auto_min_gap_seconds` (40 hours) ago, whatever
+  its outcome;
+- no emergency batch or emergency request exists;
+- the queue is not stalled: no inference hold, no head-progress alert, no stalled repair of the
+  head and no stalled-head ejection under way;
+- exactly one open PR by the review App (GitHub account type `Bot`) has its head on a
+  `bump-mathlib/` branch of TauCeti, and it targets `main`, is not a draft, is mergeable, carries
+  none of `keep`, `hold`, `wip`, `human`, `do-not-close`, `stacked-pr`, `on-hold` or a
+  `no_repair_labels` label, and is not already in the queue;
+- its own changes (merge base to head, read in the controller's clone) include `lake-manifest.json`
+  and nothing outside `TauCeti/` but the Lake pins, and include `lean-toolchain` only when
+  `bump_auto_toolchain` is on; and its `lake-manifest.json` differs from `main`'s, so a PR whose pins
+  `main` already has never lands its library changes alone.
+
+A final read of the PR just before the approval checks again that it is open, not a draft, targets
+`main`, is the bump App's, carries no hold label and has the same head.
+
+The search for the PR (one GraphQL query, `author:app/tauceti-review-bot`) runs at most every five
+minutes while the other conditions hold. An attempt then:
+
+1. records itself (`state:bump_auto`, journal `bump-auto-start`);
+2. approves the exact head with evidence of kind `bump_auto` (actor `controller:bump-auto`).
+   Admission keeps that approval without a scoreboard or PR CI only while the record names this
+   input and head, the PR is the bump App's, its paths are as above and the live Mathlib-bump check
+   passes ("Primary admission"); otherwise the approval is withdrawn `review-unsafe`, even when a
+   green scoreboard alone would keep a PR approved. The emergency lane also stages it only while the
+   record vouches for it (a toolchain bump not once `bump_auto_toolchain` is off);
+3. requests the emergency lane (surface `bump-auto`), so the PR becomes the next head in a batch of
+   its own, with its own staging run and the queue's repair, as for an admin's `gerat emergency`;
+4. posts a `:robot:` comment on the PR saying what it did and why, journals `bump-auto-started`,
+   and sends the operator a direct message.
+
+A refusal at step 2 or 3, or an approval of the PR made meanwhile by someone else, abandons the
+attempt (journal `bump-auto-abandoned`) with no gap and no block; a manual approval is never taken
+over or withdrawn. A start cut short by a restart is finished by the next pass only if its emergency
+request was already made; otherwise its approval is withdrawn, the attempt abandoned, and the next
+check (five minutes later) starts afresh from a new read of the PR. Every withdrawal acts only while
+the PR's input is still the attempt's own. The emergency request and the record that it was made
+commit in one transaction, with the start's journal entry, comment and escalation. The start also
+runs staging's diff guards on the PR's own diff (a Lake-pin bump is exempt only from the review-size
+line caps), and `on-hold` is an admission input, so adding it after admission evaluated the bump has
+the PR evaluated again. When admission finds the approval no longer passes, it records the attempt's
+withdrawal (`bump-auto-refused`, a block; `toolchain-off` when that is why, no block), the emergency
+batch may no longer take the head, and the next pass ends it. Once requested, the attempt ends in one of these ways:
+
+- **It lands.** `status.bump_auto.last` records it; the next may start after the gap.
+- **The time cap.** If it has not landed `bump_auto_max_seconds` (4 hours) after it started, the
+  controller withdraws it as `gerat emergency-` and then `gerat r-` would: the emergency batch ends
+  (`emergency-ended`, actor `controller:bump-auto`), and the approval is withdrawn. A batch already
+  landing (a passed attempt or a pending promotion) is left to land. The batch ref and the repair
+  task's retained submissions are kept and named in the PR comment and the escalation. The
+  controller sets `bump_auto_blocked`.
+- **It is ended otherwise.** `gerat r-`, `gerat emergency-`, the queue ending its batch, or a
+  push to the branch before the batch is built ends the attempt. Once inserted, the approved head is
+  what lands; a later push does not change that. An approval whose emergency request is gone is
+  withdrawn by the next pass (recorded first, retried until it succeeds), and the insertion passes
+  never draw an automatic bump's approval into an ordinary batch meanwhile. Every such end sets
+  `bump_auto_blocked`, except a textual conflict found when the batch is built
+  (`conflicts-with-main`) before it held the head, which only waits for the gap.
+- **It no longer applies.** Before it holds the head, the next pass withdraws it, without a block,
+  when `main` already has its Mathlib pins (`pins-on-main`: someone landed the same bump) or when it
+  moves `lean-toolchain` and `bump_auto_toolchain` was turned off (`toolchain-off`). A merge outside
+  the queue (`landed-externally`) also ends it without a block.
+- **An admin takes it over.** An admin's own `gerat r+` of the same head makes the approval an
+  ordinary admin approval (`evidence.admin_reapproval`): the attempt ends (`taken-over`, no block),
+  no time cap applies to it any more, and the automatic waiver no longer covers it; admission then
+  treats it as any admin approval.
+
+Every end except a landing posts a `:robot:` comment and an escalation (`bump-auto-withdrawn`,
+`bump-auto-ended`, `bump-auto-emergency-withdrawn`, `bump-auto-lost`), which is a status alert and a
+direct message when it sets the block; a landing is a direct message only. While
+`bump_auto_blocked` is on, `status.alerts` says so. Turning `bump_auto_emergency` off stops new
+attempts; one already in flight keeps its time cap.
+
+`status.bump_auto` shows the switches, the window, the attempt in flight (`active`, with `cap_at`
+and `held_at`), the last attempt (`last`) and why none is starting now (`waiting`).
+
+**Turning it on** (repository admins; the settings endpoint checks admin permission):
+
+```sh
+uv run tauceti-queue settings set bump_auto_emergency true
+```
+
+`emergency_enabled` must already be on (it is in production). To let it land toolchain bumps too:
+`uv run tauceti-queue settings set bump_auto_toolchain true`. **After a withdrawal**, look at the
+PR and the kept refs, then resume with `uv run tauceti-queue settings set bump_auto_blocked false`.
+To keep one bump PR out, label it `on-hold`; to stop altogether, set `bump_auto_emergency` to
+`false`, and withdraw an attempt in flight with `gerat emergency-` (the controller then withdraws the
+approval and blocks further attempts).
 
 ## Monitoring
 

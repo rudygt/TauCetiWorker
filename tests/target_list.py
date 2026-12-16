@@ -300,7 +300,7 @@ class Selection(unittest.TestCase):
             ("auto", ["MeasureTheory"], "every area with an eligible item is in --roadmap-skip: MeasureTheory"),
             ("Topology", [], r"in Topology \(no open items\)"),
         ):
-            with self.assertRaisesRegex(tc.NoProgress, why):
+            with self.assertRaisesRegex(tc.NoEligibleTarget, why):
                 t.candidates(self.listed, only, skip)
 
     def test_file_order_within_an_area(self):
@@ -471,8 +471,9 @@ class Round(unittest.TestCase):
         self.claims.begin_target_work.side_effect = None
         self.claims.begin_target_work.reset_mock(return_value=True)
         self.claims.begin_target_work.return_value = 1
-        with self.assertRaisesRegex(tc.NoProgress, r"none of the 8 eligible target\(s\) of targets.md tried"):
+        with self.assertRaisesRegex(tc.NoProgress, r"none of the 8 eligible target\(s\) of targets.md tried") as scan:
             self.author()
+        self.assertNotIsInstance(scan.exception, tc.NoEligibleTarget)
         self.assertEqual(self.claims.begin_target_work.call_count, work.MAX_TARGET_TRIES)
 
     def test_an_item_that_landed_long_ago_is_not_assigned_again(self):
@@ -484,15 +485,16 @@ class Round(unittest.TestCase):
         self.claims.begin_target_work.assert_called_once_with("Algebra", "new")
 
     def test_nothing_is_authored_without_an_eligible_item_or_a_live_view(self):
-        with self.assertRaisesRegex(tc.NoProgress, "offers nothing to author in Probability"):
+        with self.assertRaisesRegex(tc.NoEligibleTarget, "offers nothing to author in Probability"):
             self.author("Probability")
 
         def unreadable():
             raise tc.GitHubError("HTTP 504")
 
         self.w.gh.open_prs = unreadable
-        with self.assertRaisesRegex(tc.NoProgress, "cannot read pull requests for the target list"):
+        with self.assertRaisesRegex(tc.NoProgress, "cannot read pull requests for the target list") as read:
             self.author()
+        self.assertNotIsInstance(read.exception, tc.NoEligibleTarget)
         self.assertEqual(self.prompts, [])
         self.claims.begin_target_work.assert_not_called()
 
@@ -544,7 +546,7 @@ class Forgejo(unittest.TestCase):
         self.source = ForgejoWorkerSource(RepositoryIdentity(self.repo, 7), self.api, token_file=None)
         self.closed = []  # the closed-pull listing's pages; `found` is the keyword search's
         self.found = []
-        self.api.pages.side_effect = lambda path: iter(self.closed if "/pulls?" in path else self.found)
+        self.api.pages.side_effect = lambda path, **_options: iter(self.closed if "/pulls?" in path else self.found)
         self.api.pull.side_effect = lambda _repository, number: {"number": number, "base": {"ref": "main"}}
         self.source.open_prs = Mock(return_value=[])
 
@@ -567,6 +569,7 @@ class Forgejo(unittest.TestCase):
         recent = self.source.merged_prs(f"{t.MERGED_SEARCH} sort:updated-desc", limit=1)
         self.assertEqual([(d["number"], d["url"]) for d in recent], [(4, self.repo.pull_url(4))])
         self.assertEqual(self.api.pages.call_args.args[0], "repos/one/project/pulls?state=closed&stat=false")
+        self.assertEqual(self.api.pages.call_args.kwargs, {"page_size": 20}, "closed pull listings read short pages")
         self.api.max_pages = 1
         self.assertEqual(self.source.merged_prs(f"{t.MERGED_SEARCH} sort:created", limit=200), [])
         self.api.max_pages = 100

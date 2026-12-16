@@ -87,6 +87,7 @@ RUN_STDLIB=(
   queue_repair_experiment.py
   queue_repair_task.py
   queue_repair_additive.py
+  queue_module_times.py
   queue_repair_locks.py
   queue_repair_cleanup.py
   queue_install_releases.py
@@ -179,6 +180,7 @@ RUN_STDLIB=(
   local_axioms.py
   verification.py
   verification_audit.py
+  verification_lazy.py
   ledger_blocking.py
   loop_sigterm.py
   graceful_restart.py
@@ -215,8 +217,10 @@ RUN_STDLIB=(
   queue_commands.py
   queue_github_adapter.py
   queue_main_integration.py
+  queue_bump_auto.py
   queue_forgejo_pr_build.py
   queue_feeds.py
+  queue_feed_scale.py
   queue_landing_receipts.py
   queue_server.py
   queue_bump_push.py
@@ -261,6 +265,7 @@ RUN_STDLIB=(
   queue_statistics.py
   queue_admission_state.py
   queue_admission.py
+  queue_signers.py
   queue_admission_evidence.py
   queue_insertion_check.py
   queue_admission_adapter.py
@@ -308,6 +313,7 @@ RUN_STDLIB=(
   rubric_bundle.py
   safe_exists.py
   scoreboard_trust.py
+  review_signers.py
   security_audit.py
   security_audit_pool.py
   security_audit_watchdog.py

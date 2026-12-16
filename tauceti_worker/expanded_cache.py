@@ -9,6 +9,7 @@ read-only artifact hard links keep hydrated files alive independently of pool GC
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import json
@@ -153,12 +154,43 @@ def link(source, target, guard=None):
         raise SharedLinkUnavailable(f"cannot hard-link {source} -> {target}: {error}") from error
 
 
+TOOL_ATTEMPTS = 3
+RETRY_TOOLS = contextvars.ContextVar("expanded_cache_retry_tools", default=False)
+
+
+def run_tool(run, command, *, timeout, reset=None, **options):
+    """Run one short toolchain helper; during `expand`, retry an expired deadline with a doubled one.
+
+    These helpers (`lean --print-prefix`, the hash helper, `leantar`) normally finish within seconds.
+    A host that was paused or is paging (a VM snapshot, a ballooned guest) can run past a deadline
+    with nothing wrong, and failing expansion then throws away the hydration already done.
+    `subprocess.run` kills the expired child, so a retry is safe; `reset` clears partial output
+    first. Only expansion opts in (see `expand`): the canonical store's relinking budgets its own
+    time. A helper that keeps expiring still fails, after the sum of the doubled deadlines.
+    """
+    attempts = TOOL_ATTEMPTS if RETRY_TOOLS.get() else 1
+    for attempt in range(attempts):
+        deadline = timeout * 2**attempt
+        try:
+            return run(command, timeout=deadline, **options)
+        except subprocess.TimeoutExpired:
+            if attempt + 1 == attempts:
+                raise
+            log(f"expanded cache: {Path(command[0]).name} exceeded {deadline:g}s; retrying with {deadline * 2:g}s")
+            if reset is not None:
+                reset()
+
+
+def lean_prefix(cwd, env):
+    return Path(
+        run_tool(subprocess.check_output, ["lean", "--print-prefix"], timeout=10, cwd=cwd, env=env, text=True).strip()
+    )
+
+
 def native(cwd, env, pool):
     clean = dict(env, LEAN_PATH="")
     clean.pop("LEAN_SYSROOT", None)
-    prefix = Path(
-        subprocess.check_output(["lean", "--print-prefix"], cwd=cwd, env=clean, text=True, timeout=10).strip()
-    )
+    prefix = lean_prefix(cwd, clean)
     driver = HERE / "scripts/CacheHash.lean"
     info = (prefix / "bin/lean").stat()
     libraries = [
@@ -221,7 +253,7 @@ def hashes(program, paths, directory):
     request = directory / "hash-request.json"
     request.write_text(json.dumps([str(p) for p in paths]))
     timeout = max(45, len(paths) // 20)
-    result = subprocess.check_output([str(program), str(request)], text=True, timeout=timeout)
+    result = run_tool(subprocess.check_output, [str(program), str(request)], timeout=timeout, text=True)
     return {path: f"{value:016x}" for path, value in map(json.loads, result.splitlines())}
 
 
@@ -601,7 +633,16 @@ def install_local_revision(download: Path, revision: str, installed: str | None)
     return len(changed)
 
 
-def expand(
+def expand(*args, **options):
+    """Expand and hydrate every selected archive (see `_expand`), retrying helpers that run past a deadline."""
+    token = RETRY_TOOLS.set(True)
+    try:
+        return _expand(*args, **options)
+    finally:
+        RETRY_TOOLS.reset(token)
+
+
+def _expand(
     download,
     private,
     cwd,
@@ -642,7 +683,7 @@ def expand(
         return deferred
     deadline = math.inf if deadline is None else deadline
     program = None
-    lean_prefix = None
+    prefix = None
     leantar_jobs = str(max(4, min(12, os.cpu_count() or 4)))
     completed = 0
     from .canonical_store import Guard, fingerprint, reconcile, rejected
@@ -746,19 +787,24 @@ def expand(
                             base=[str(base / "lib"), str(base / "ir")],
                         )
                     )
-                if lean_prefix is None:
-                    lean_prefix = Path(
-                        subprocess.check_output(
-                            ["lean", "--print-prefix"], cwd=cwd, env=env, text=True, timeout=10
-                        ).strip()
-                    )
-                subprocess.run(
-                    [str(lean_prefix / "bin/leantar"), "--jobs", leantar_jobs, "-x", "-j", "-"],
+                if prefix is None:
+                    prefix = lean_prefix(cwd, env)  # once per expansion, not once per batch
+
+                def clear_partial_output(jobs=jobs):
+                    for job in jobs:
+                        for directory in job["base"]:
+                            shutil.rmtree(directory)
+                            os.mkdir(directory)
+
+                run_tool(
+                    subprocess.run,
+                    [str(prefix / "bin/leantar"), "--jobs", leantar_jobs, "-x", "-j", "-"],
+                    timeout=120,
+                    reset=clear_partial_output,
                     input=json.dumps(jobs),
                     text=True,
                     check=True,
                     capture_output=True,
-                    timeout=120,
                 )
                 files = [p for p in work.rglob("*") if p.is_file() and p.suffix not in (".trace", ".hash", ".json")]
                 computed = hashes(program, files, work)

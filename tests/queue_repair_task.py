@@ -86,6 +86,7 @@ from tauceti_queue import chain as chain_tool  # noqa: E402
 from tauceti_queue import diagnostics as queue_diagnostics  # noqa: E402
 from tauceti_queue import (  # noqa: E402
     diff_guard,
+    module_times,
     repair,
     repair_additive,
     repair_audit,
@@ -220,7 +221,8 @@ if args[:1] == ["build"]:
                 print("  [apply] Instead, use `.fst`.")
             rc = 1
         else:
-            print(f"✔ [{index}/{len(modules)}] Built {name} (0.1s)")
+            seconds = re.search(r"STUB_SECONDS (\d+)", path.read_text())
+            print(f"✔ [{index}/{len(modules)}] Built {name} ({seconds[1] + 's' if seconds else '0.1s'})")
     if "-o" in args and rc == 0:
         artifacts = Path(os.environ["LAKE_CACHE_DIR"]) / "artifacts"
         artifacts.mkdir(parents=True, exist_ok=True)
@@ -442,6 +444,11 @@ elif mode == "drop-member":
 elif mode == "sleep":
     time.sleep(float(os.environ.get("STUB_SLEEP", "30")))
     finish()
+elif mode == "killed":
+    # Some work, then the process is killed (an OOM kill, say): no provider error, no result.
+    import signal
+    print(json.dumps({"type": "item.completed", "item": {"id": "c1", "type": "command_execution", "command": "ls", "exit_code": 0}} if agent == "codex" else {"type": "assistant", "session_id": session, "message": {"id": "m0", "model": "claude-opus-5-5", "usage": {"input_tokens": 1, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}}), flush=True)
+    os.kill(os.getpid(), signal.SIGKILL)
 elif mode == "529":
     print("API Error: 529 Overloaded", flush=True)
     sys.exit(1)
@@ -1936,6 +1943,20 @@ class RebaseArtifacts(Fixture):
             )
         )
         self.assertEqual([c["source_pr"] for c in outcome["conflicts"]], [f"{PROJECT}#2"])
+
+    def test_a_killed_agent_is_released_as_a_crash_not_a_judgement(self):
+        """The queue's stalled-head rule reads an unresolved conflict as the agent's judgement unless the
+        release says the agent did not finish normally."""
+        from tauceti_queue import controller as controller_module
+
+        os.environ["STUB_AGENT_MODE"] = "killed"
+        cfg = self.config()
+        repair_task.claim_and_run(cfg, self.client(cfg))
+        [release] = self.service.releases
+        self.assertEqual(release["reason"], "agent_failed", release)
+        self.assertIn("the conflict stays unresolved", release["error"])
+        self.assertRegex(release["error"], r"^the repair agent did not finish normally \(exit (-9|137)\); ")
+        self.assertTrue(controller_module.STALLED_HEAD_CRASH.search(release["error"]))
 
     def test_the_agent_cannot_replay_or_move_history(self):
         """The agent commits its resolution, cherry-picks the next member and moves HEAD: the worker
@@ -5815,6 +5836,88 @@ class PreRebasedPrepare(Fixture):
         self.assertEqual(outcome["publish"]["revision"], self.raw["tip"])
 
 
+class ModuleTimeLimit(Fixture):
+    """Decision 395 B: a prepare removes the member that adds a module over the per-module elaboration
+    limit, emptying its commit with an explanation the withdrawal comment quotes."""
+
+    BROKEN = ()
+    MEMBER_FILES = {2: {"TauCeti/Two.lean": "-- STUB_SECONDS 400\ntheorem two : True := trivial\n"}}
+    # The module graph follows the Lakefile's libraries (`module_times.buildable`).
+    BASE_FILES = {"lakefile.toml": 'name = "TauCeti"\n\n[[lean_lib]]\nname = "TauCeti"\nglobs = ["TauCeti.*"]\n'}
+
+    def setUp(self):
+        super().setUp()
+        self.service.tasks[1]["kind"] = "prepare"
+        self.alone: list[str] = []
+
+        def time_alone(worktree, env, lake, module, timeout, log, cancel=None):
+            # The stub's `lake env lean`: the module's STUB_SECONDS, as for its build.
+            self.alone.append(module)
+            found = re.search(r"STUB_SECONDS (\d+)", (worktree / module_times.path_of(module)).read_text())
+            return min(float(found[1]) if found else 0.1, timeout)
+
+        patcher = patch.object(module_times, "time_alone", time_alone)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def chain(self, tip: str) -> list:
+        return chain_tool.chain_commits(self.content.clone, self.content.base, tip)
+
+    def test_a_prepare_removes_the_member_that_adds_a_module_over_the_limit(self):
+        self.service.tasks[1]["extra"]["module_time_limits"] = {"new_seconds": 300}
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        record = outcome["module_times"]
+        [rejected] = record["rejected"]
+        self.assertEqual(
+            (rejected["member"], rejected["module"], rejected["seconds"], rejected["alone"], rejected["kind"]),
+            (f"{PROJECT}#2", "TauCeti.Two", 400.0, 400.0, "new"),
+        )
+        self.assertEqual(self.alone, ["TauCeti.Two", "TauCeti.Two"], "only the suspect, twice, over the limit")
+        self.assertEqual([b["log"] for b in record["builds"]], [repair_stream.BUILD_LOG, "verify-build.log"])
+        tip = self.service.results[0]["tip_sha"]
+        one, two, three = self.chain(tip)
+        self.assertEqual(two.tree, chain_tool.tree_of(self.content.clone, two.parents[0]), "emptied")
+        self.assertIn(module_times.MARKER, two.message)
+        self.assertIn("`TauCeti.Two` took 400 s to elaborate on its own", two.message)
+        self.assertIn("a new module may take at most 300 s", two.message)
+        self.assertNotEqual(one.tree, chain_tool.tree_of(self.content.clone, one.parents[0]))
+        self.assertNotEqual(three.tree, chain_tool.tree_of(self.content.clone, three.parents[0]))
+        self.assertEqual(self.agent_calls(), [], "no agent: the rest of the chain built clean")
+        [verification] = outcome["verification"]
+        self.assertEqual(verification["tip"], tip)
+
+    def test_without_limits_in_the_claim_nothing_is_judged(self):
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual((outcome["status"], outcome["reason"]), ("released", "prepared_clean"), outcome)
+        self.assertIsNone(outcome["module_times"]["limits"])
+        self.assertNotIn("rejected", outcome["module_times"])
+
+    def test_a_module_under_the_limit_leaves_the_prepare_clean(self):
+        self.service.tasks[1]["extra"]["module_time_limits"] = {"new_seconds": 1000}
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual((outcome["status"], outcome["reason"]), ("released", "prepared_clean"), outcome)
+        judged = {e["module"]: e["estimate"] for e in outcome["module_times"]["judged"]}
+        self.assertEqual(judged, {"TauCeti.One": 0.1, "TauCeti.Two": 400.0, "TauCeti.Three": 0.1})
+        self.assertEqual(self.alone, [], "far under the limit: nothing measured alone")
+
+    def test_a_repair_is_not_judged(self):
+        self.service.tasks[1]["kind"] = "repair"
+        self.service.tasks[1]["extra"]["module_time_limits"] = {"new_seconds": 300}
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertNotIn("rejected", outcome["module_times"])
+        self.assertIsNone(outcome["module_times"]["limits"])
+
+    def test_the_agent_must_keep_a_removed_member_empty(self):
+        tracker = module_times.Tracker(self.content.clone, self.content.base, module_times.Limits(), judging=True)
+        tracker.rejected[f"{PROJECT}#2"] = {"explanation": module_times.MARKER + " Two is too slow."}
+        self.assertEqual(tracker.left_in(self.content.tip), [f"{PROJECT}#2"])
+
+
 class ErrorParsing(unittest.TestCase):
     def test_continuation_lines_and_terminators(self):
         lines = [
@@ -7685,6 +7788,7 @@ class WorkerAudits(Fixture):
         """Ref 330, item 2: once the prepare's chain builds, the changed-module lint runs before the audit,
         and its findings go back to the agent's own session; the one verification that follows is complete."""
         self.service.tasks[1]["kind"] = "prepare"
+        self.service.tasks[1]["extra"]["whole_library_checks"] = True
         self.simp_nf_finding()
         cfg = self.config()
         outcome = repair_task.claim_and_run(cfg, self.client(cfg))
@@ -7733,6 +7837,98 @@ class WorkerAudits(Fixture):
         early_scripts = lints[0][-1]
         self.assertIn(f"/{repair_audit.VERIFIER_DIR}/early-lint-", early_scripts)
         self.assertEqual(list((cfg.root / repair_audit.TOOLS_DIR / repair_audit.VERIFIER_DIR).iterdir()), [])
+
+    def test_a_prepare_leaves_the_whole_library_lint_and_audit_to_ci(self):
+        """Decision 395 C: a prepare's checks leave the whole-library lint, its docstring scan and the
+        audit's import and axiom scan to the head's CI. The duplicate-declaration check, the changed-module
+        lint, the module-system check and the source lints still run, and a pass is the prepare's local
+        verification but no attestation."""
+        if type(self) is not WorkerAudits:
+            self.skipTest("a clean streamed prepare is released without verification")
+        self.service.tasks[1]["kind"] = "prepare"
+        self.service.tasks[1]["extra"]["policy_commit"] = self.content.base
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        checks = verification["checks"]
+        self.assertIs(checks["full"], False)
+        self.assertEqual((checks["lint"]["scope"], checks["lint"]["findings"]), ("changed", 0))
+        self.assertNotIn("docscan", checks)
+        self.assertNotIn("changed_lint", checks)
+        for name in ("audit", "module_system", "style_lint", "dot_notation"):
+            self.assertEqual(checks[name]["rc"], 0, name)
+        # The early lint, then the checks' changed-only lint: no whole-library lint.
+        self.assertEqual(
+            (self.stub_dir / "lint-runs.log").read_text().splitlines(), ["1 TauCeti.One TauCeti.Three TauCeti.Two"] * 2
+        )
+        # The audit driver ran only its duplicate check, beside the early lint and in the checks.
+        self.assertFalse((self.stub_dir / "audit-runs.log").exists())
+        self.assertEqual(len((self.stub_dir / "duplicates-runs.log").read_text().splitlines()), 2)
+        notes = json.loads(self.service.results[0]["worker_notes"])
+        self.assertEqual(notes["local_verification"], {"tip": outcome["tip"], "checks_passed": True})
+        self.assertNotIn("attestation", notes)
+
+    def test_a_prepare_with_too_many_changed_modules_runs_no_environment_lint(self):
+        if type(self) is not WorkerAudits:
+            self.skipTest("a clean streamed prepare is released without verification")
+        self.service.tasks[1]["kind"] = "prepare"
+        with patch.object(repair_audit, "CHANGED_LINT_MODULE_LIMIT", 2):
+            cfg = self.config()
+            outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        checks = verification["checks"]
+        self.assertEqual(checks["lint"], {"findings": 0, "skipped": "whole_library_checks_off", "scope": "none"})
+        self.assertEqual(checks["changed_lint"], {"skipped": "module_limit", "modules": 3})
+        self.assertFalse((self.stub_dir / "lint-runs.log").exists())
+
+    def test_the_runtime_setting_restores_a_prepares_whole_library_checks(self):
+        if type(self) is not WorkerAudits:
+            self.skipTest("a clean streamed prepare is released without verification")
+        self.service.tasks[1]["kind"] = "prepare"
+        self.service.tasks[1]["extra"]["whole_library_checks"] = True
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        checks = outcome["verification"][-1]["checks"]
+        self.assertIs(checks["full"], True)
+        self.assertEqual(checks["lint"]["scope"], "full")
+        self.assertEqual(len((self.stub_dir / "audit-runs.log").read_text().splitlines()), 1)
+
+    def test_whole_library_checks_by_task_kind(self):
+        for kind, extra, expected in (
+            ("repair", {}, True),
+            ("rebase_conflict", {}, True),
+            ("prepare", {}, False),
+            ("prepare", {"whole_library_checks": False}, False),
+            ("prepare", {"whole_library_checks": True}, True),
+        ):
+            task = types.SimpleNamespace(kind=kind, extra=extra)
+            self.assertIs(repair_task.whole_library_checks(task), expected, (kind, extra))
+        worktree = self.root / "settings"
+        path = repair_audit.write_settings(worktree, base="b" * 40, tools_root=self.root, full=False)
+        self.assertIs(json.loads(path.read_text())["full"], False, "the agent's build helper leaves them out too")
+        path = repair_audit.write_settings(worktree, base="b" * 40, tools_root=self.root)
+        self.assertNotIn("full", json.loads(path.read_text()))
+
+    def test_a_prepares_changed_only_lint_driver_failure_leaves_the_lint_to_ci(self):
+        """Without the whole-library lint to replace it, a changed-only driver failure naming no module is
+        no finding: the head's CI lints."""
+        if type(self) is not WorkerAudits:
+            self.skipTest("a clean streamed prepare is released without verification")
+        self.service.tasks[1]["kind"] = "prepare"
+        self.findings("lint-driver-failure", "LINT-ENV: FAIL \u2014 driver failure: report parsing failed")
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        checks = verification["checks"]
+        self.assertEqual((checks["lint"]["scope"], checks["lint"]["findings"]), ("none", 0))
+        self.assertEqual(checks["changed_lint"]["skipped"], "driver_failure")
 
     def test_a_repair_verifies_without_the_early_lint(self):
         self.simp_nf_finding()
@@ -7783,6 +7979,7 @@ class WorkerAudits(Fixture):
 
     def test_two_early_handoffs_then_the_verification_runs_as_before(self):
         self.service.tasks[1]["kind"] = "prepare"
+        self.service.tasks[1]["extra"]["whole_library_checks"] = True
         finding = {"kind": "lint", "module": "TauCeti.Two", "path": "TauCeti/Two.lean", "linter": "simpNF"}
         finding |= {"declaration": "two", "message": "simpNF: two"}
         failed = {"status": "failed", "diagnostics": [finding], "findings": 1}
@@ -7893,6 +8090,7 @@ class WorkerAudits(Fixture):
         """Batch 1514: two members declare one name in different modules, which compiles. The whole-library
         duplicate check beside the early lint finds it, and the agent's own session gets it before the audit."""
         self.service.tasks[1]["kind"] = "prepare"
+        self.service.tasks[1]["extra"]["whole_library_checks"] = True
         self.findings("audit-findings", DUPLICATE_LINE)
         cfg = self.config()
         outcome = repair_task.claim_and_run(cfg, self.client(cfg))
@@ -7915,6 +8113,49 @@ class WorkerAudits(Fixture):
         self.assertEqual(len((self.stub_dir / "audit-runs.log").read_text().splitlines()), 1)
         self.assertTrue(early["duplicates"]["log"].endswith("/early-duplicates.log"))
         self.assertIn("/audit-driver --duplicates-only", Path(early["duplicates"]["log"]).read_text())
+
+    def test_a_prepare_hands_an_early_nolint_ratchet_failure_to_the_same_session(self):
+        """Task 2282 (10 Dec 2026): the early lint's `@[nolint]` ratchet failed in 16 s, naming a declaration
+        but no module. That is a finding for the agent's own session, not an unavailable lint."""
+        self.service.tasks[1]["kind"] = "prepare"
+        self.service.tasks[1]["extra"]["whole_library_checks"] = True
+        self.findings(
+            "lint-findings",
+            "lint-env: @[nolint <linter>] application(s) under TauCeti/ not accounted for in "
+            "/v/scripts/lint-nolints-allowlist.txt (as '<linter> <declaration>'):\n"
+            "  unusedArguments TauCeti.SchurLe\n"
+            "Silencing an environment linter bypasses the baseline. If a @[nolint <linter>] is\n"
+            "::error::lint-env: unaccounted '@[nolint]' application(s); see the list above\n"
+            "LINT-ENV: FAIL \u2014 unaccounted '@[nolint]' application(s); see the list above",
+        )
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual(outcome["status"], "adopted", outcome)
+        early, again = outcome["early_lint"]
+        self.assertEqual((early["status"], early["findings"]), ("failed", 1), early)
+        self.assertEqual((early["lint"]["status"], early["lint"]["findings"]), ("failed", 1))
+        self.assertEqual(again["status"], "passed")
+        [verification] = outcome["verification"]
+        self.assertTrue(verification["ok"], verification)
+        calls = self.agent_calls()
+        self.assertEqual([c["resume"] for c in calls], [None, "sess-1"])
+        self.assertIn("`@[nolint unusedArguments]` on `TauCeti.SchurLe` is not in the pinned", calls[1]["prompt"])
+        self.assertEqual(len((self.stub_dir / "audit-runs.log").read_text().splitlines()), 1)
+
+    def test_nolint_findings_without_a_listed_application_keep_the_fail_line(self):
+        fail = "LINT-ENV: FAIL \u2014 unaccounted '@[nolint]' application(s); see the list above"
+        self.assertEqual(repair_audit.nolint_findings("LINT-ENV: FAIL \u2014 driver failure: x\n"), [])
+        self.assertEqual(
+            repair_audit.nolint_findings(f"  unusedArguments TauCeti.X\n{fail}\n"),
+            [{"kind": "lint", "module": "", "message": fail}],
+        )
+        listed = repair_audit.nolint_findings(
+            f"{repair_audit.NOLINT_RATCHET_HEADER}/a.txt:\n  unusedArguments TauCeti.\u00aba b\u00bb\n"
+            f"  simpNF TauCeti.Z\nSilencing\n  unusedArguments TauCeti.after\n{fail}\n"
+        )
+        self.assertEqual(len(listed), 2)
+        self.assertIn("`TauCeti.\u00aba b\u00bb`", listed[0]["message"])
+        self.assertIn("`@[nolint simpNF]` on `TauCeti.Z`", listed[1]["message"])
 
     def test_the_early_duplicate_check_runs_without_changed_modules(self):
         worktree = self.root / "wt"
@@ -8670,6 +8911,7 @@ class StreamAudits(WorkerAudits):
 
     def test_a_clean_preparation_attests_its_streamed_checks_in_its_release(self):
         self.service.tasks[1]["kind"] = "prepare"
+        self.service.tasks[1]["extra"]["whole_library_checks"] = True
         self.service.tasks[1]["extra"]["policy_commit"] = self.content.base
         cfg = self.config()
         outcome = repair_task.claim_and_run(cfg, self.client(cfg))
@@ -8679,6 +8921,22 @@ class StreamAudits(WorkerAudits):
         self.assertEqual(
             (attested["tip"], attested["policy_commit"], attested["lint_scope"]),
             (self.content.tip, self.content.base, "full"),
+        )
+
+    def test_a_clean_preparation_without_the_whole_library_checks_is_released_unattested(self):
+        """Decision 395 C: the streamed checks of a prepare leave the whole-library lint and audit to CI;
+        a clean build is released as prepared without an attestation."""
+        self.service.tasks[1]["kind"] = "prepare"
+        self.service.tasks[1]["extra"]["policy_commit"] = self.content.base
+        cfg = self.config()
+        outcome = repair_task.claim_and_run(cfg, self.client(cfg))
+        self.assertEqual((outcome["status"], outcome["reason"]), ("released", "prepared_clean"), outcome)
+        [release] = self.service.releases
+        self.assertNotIn("attestation", release.get("notes") or {})
+        self.assertFalse((self.stub_dir / "audit-runs.log").exists())
+        self.assertEqual(len((self.stub_dir / "duplicates-runs.log").read_text().splitlines()), 1)
+        self.assertEqual(
+            (self.stub_dir / "lint-runs.log").read_text().splitlines(), ["1 TauCeti.One TauCeti.Three TauCeti.Two"]
         )
 
     def streamed_check_priority(self, kind: str) -> list:
@@ -8721,6 +8979,7 @@ class StreamAudits(WorkerAudits):
     test_an_early_lint_that_cannot_run_leaves_the_verification_as_before = None
     test_two_early_handoffs_then_the_verification_runs_as_before = None
     test_a_prepare_hands_an_early_duplicate_declaration_to_the_same_session = None
+    test_a_prepare_hands_an_early_nolint_ratchet_failure_to_the_same_session = None
 
 
 class SessionStartLints(Fixture):

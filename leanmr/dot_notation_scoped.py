@@ -15,7 +15,12 @@ Added ownership alone would make the official script check every file. It cannot
 there: a declaration is one only when its namespace path is not owned. So the changed files are
 checked exactly as the official `--only-modules` run checks them when ownership is unchanged.
 
-usage: dot_notation_scoped.py SCRIPTS CACHE MANIFEST_KEY LIBRARY_KEY [ADDED] -- LINT_ARGS...
+REMOVED lists paths the changed files dropped. fast_verify sends them here only when each one's
+final component is not a Mathlib namespace name, so none can turn a reference anywhere into a
+finding (see `find_violations`); they are left in `owned` (harmless) and only mark ownership as
+not equal to the base, so the base ownership is not cached under the merge-base key.
+
+usage: dot_notation_scoped.py SCRIPTS CACHE MANIFEST_KEY LIBRARY_KEY [ADDED [REMOVED]] -- LINT_ARGS...
 """
 
 import argparse
@@ -54,8 +59,9 @@ def cached(directory: pathlib.Path, name: str, compute):
 
 def main(argv: list[str]) -> int:
     split = argv.index("--")
-    scripts, cache, manifest_key, library_key, *added_json = argv[:split]
-    added = {tuple(path) for path in json.loads(added_json[0])} if added_json else set()
+    scripts, cache, manifest_key, library_key, *rest = argv[:split]
+    added = {tuple(path) for path in json.loads(rest[0])} if rest else set()
+    removed = {tuple(path) for path in json.loads(rest[1])} if len(rest) > 1 else set()
     lint_args = argv[split + 1 :]
     sys.path.insert(0, scripts)
     import lean_source
@@ -89,9 +95,10 @@ def main(argv: list[str]) -> int:
         lambda: sorted(lean_source.mathlib_namespaces(known.mathlib_root, context)),
     )
     base_key = f"ownership-{digest}-{library_key}"
-    if added and stored(directory, base_key) is None:
-        # The current tree owns more than the merge base: its ownership must not be kept under the
-        # merge base's key, where a later change from that base would read it as the base's.
+    if (added or removed) and stored(directory, base_key) is None:
+        # The current tree's ownership differs from the merge base's (it adds paths, or drops inert
+        # ones): it must not be kept under the merge base's key, where a later change from that base
+        # would read it as the base's.
         owned = {tuple(path) for path in whole_library()}
     else:
         owned = {tuple(path) for path in cached(directory, base_key, whole_library)} | added

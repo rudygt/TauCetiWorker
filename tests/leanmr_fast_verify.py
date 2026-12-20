@@ -513,23 +513,85 @@ class TestFastVerify(unittest.TestCase):
             cmd, tmp = fast_verify._dot_notation_command(ctx)
             if tmp is not None:
                 tmp.cleanup()
-            added = json.loads(cmd[cmd.index("--") - 1]) if "--" in cmd else None
-            return Path(cmd[1]).name, added
+            if "--" in cmd:
+                sep = cmd.index("--")
+                return Path(cmd[1]).name, json.loads(cmd[sep - 2]), json.loads(cmd[sep - 1])
+            return Path(cmd[1]).name, None, None
 
         self.assertEqual(
-            command("module\npublic import TauCeti.A\ntheorem t : True := trivial\n"), ("dot_notation_scoped.py", [])
+            command("module\npublic import TauCeti.A\ntheorem t : True := trivial\n"),
+            ("dot_notation_scoped.py", [], []),
         )
         self.assertEqual(
             command("module\nnamespace TauCeti\nstructure New : Type where\nend TauCeti\n"),
-            ("dot_notation_scoped.py", [["TauCeti", "New"]]),
+            ("dot_notation_scoped.py", [["TauCeti", "New"]], []),
         )
-        # Ownership a change takes away can add findings in any file: the official script checks them all.
+        # Ownership a change takes away can add findings in any file; without the cached Mathlib
+        # namespace set to prove the dropped path inert, the official script checks them all.
         (root / "TauCeti/B.lean").write_text("module\nnamespace TauCeti\nstructure Old : Type where\nend TauCeti\n")
         subprocess.run(["git", "-C", str(root), "commit", "-qam", "Old"], check=True)
         head = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True
         ).stdout.strip()
-        self.assertEqual(command("module\n"), ("lint-dot-notation.py", None))
+        self.assertEqual(command("module\n"), ("lint-dot-notation.py", None, None))
+
+    def test_an_inert_ownership_removal_stays_scoped_when_the_tail_is_not_a_mathlib_name(self) -> None:
+        import hashlib
+        import unicodedata
+
+        import tauceti_tools
+        from tauceti_tools import local_scope
+
+        SCRIPTS = Path(tauceti_tools.__file__).parent / "assets/scripts"
+        root = self._git_project()
+        (root / "lake-manifest.json").write_text("{}\n")
+        (root / "TauCeti/B.lean").write_text(
+            "module\nnamespace TauCeti\nstructure Old : Type where\nend TauCeti\n"
+        )
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "base owns TauCeti.Old"], check=True)
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True
+        ).stdout.strip()
+        manifest_key = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", f"{head}:lake-manifest.json"],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        version = repr((sys.version_info[:2], unicodedata.unidata_version)).encode()
+        digest = hashlib.sha256((SCRIPTS / "lean_source.py").read_bytes() + version).hexdigest()[:16]
+
+        def driver_when_mathlib_names_are(names):
+            cache = Path(tempfile.mkdtemp(prefix="test-fv-dot-names-"))
+            self.addCleanup(shutil.rmtree, cache, True)
+            store = cache / "leanmr/dot-notation"
+            store.mkdir(parents=True)
+            (store / f"namespaces-{digest}-{manifest_key}.json").write_text(json.dumps(sorted(names)))
+            (root / "TauCeti/B.lean").write_text("module\n")  # drops ("TauCeti", "Old")
+            work = Path(tempfile.mkdtemp(dir=root))
+            ctx = fast_verify.Context(
+                root=root,
+                policy="ordinary",
+                selected={
+                    "mode": "scoped",
+                    "modules": ["TauCeti.B"],
+                    "changed": ["TauCeti/B.lean"],
+                    "merge_base": head,
+                },
+                official=SimpleNamespace(SCRIPTS=SCRIPTS, LEAN_ROOT="TauCeti", git=local_scope.git),
+                env={},
+                work=work,
+            )
+            with patch.dict(os.environ, {"XDG_CACHE_HOME": str(cache)}):
+                cmd, tmp = fast_verify._dot_notation_command(ctx)
+            if tmp is not None:
+                tmp.cleanup()
+            return Path(cmd[1]).name
+
+        # "Old" is not a Mathlib namespace name, so dropping TauCeti's ownership of it can create no
+        # finding anywhere: the scoped driver still runs over only the changed files.
+        self.assertEqual(driver_when_mathlib_names_are(["Finset", "Matrix"]), "dot_notation_scoped.py")
+        # If the dropped path's tail *is* a Mathlib namespace name, the whole-tree lint is required.
+        self.assertEqual(driver_when_mathlib_names_are(["Matrix", "Old"]), "lint-dot-notation.py")
 
     @unittest.skipUnless(shutil.which("lean") and shutil.which("lake"), "Lean/Lake needed for native fixture")
     def test_real_lake_readonly_cache_unpacks_ltar_without_writing_private_cache(self) -> None:

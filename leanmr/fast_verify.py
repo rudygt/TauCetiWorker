@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -778,9 +779,23 @@ def _style_captured(ctx: Context, procs: list[subprocess.Popen], lock: threading
     return _run_captured(ctx, "lint-style.sh", env=lint_env(ctx), procs=procs, procs_lock=lock)
 
 
+def _cached_mathlib_names(scripts: Path, cache: Path, manifest_key: str) -> set[str] | None:
+    """The Mathlib namespace-name set `dot_notation_scoped.py` cached for this Mathlib pin, or None
+    when it has not been computed yet. Keyed, like that cache, by the parser's bytes and the Python
+    and Unicode versions, plus the merge-base manifest."""
+    version = repr((sys.version_info[:2], unicodedata.unidata_version)).encode()
+    digest = hashlib.sha256((Path(scripts) / "lean_source.py").read_bytes() + version).hexdigest()[:16]
+    try:
+        return set(json.loads((Path(cache) / f"namespaces-{digest}-{manifest_key}.json").read_text()))
+    except (OSError, ValueError):
+        return None
+
+
 def _dot_notation_command(ctx: Context) -> tuple[list[str], tempfile.TemporaryDirectory | None]:
-    """The dot-notation lint's command: `dot_notation_scoped.py` when the change leaves ownership alone
-    or only adds to it, the official lint over the merge-base tree when it takes ownership away."""
+    """The dot-notation lint's command: `dot_notation_scoped.py` when the change leaves ownership
+    alone, only adds to it, or only drops paths whose tail is not a Mathlib namespace name (which
+    can change no finding); the official lint over the merge-base tree when it takes relevant
+    ownership away."""
     lean_source = load_script(ctx.official.SCRIPTS, "lean_source.py")
     paths = [module_path(module) for module in (*ctx.modules, *ctx.deleted)]  # deletions change ownership too
 
@@ -804,25 +819,41 @@ def _dot_notation_command(ctx: Context) -> tuple[list[str], tempfile.TemporaryDi
     ]
     official = [sys.executable, ctx.official.SCRIPTS / "lint-dot-notation.py"]
     base_owned, now_owned = owned(ctx.base_tree(paths)), owned(ctx.root)
-    if base_owned <= now_owned:
+    added, removed = now_owned - base_owned, base_owned - now_owned
+    try:
+        keys = ctx.git(
+            "rev-parse", f"{ctx.merge_base}:lake-manifest.json", f"{ctx.merge_base}:{ctx.library}"
+        ).split()
+    except subprocess.CalledProcessError:
+        keys = None
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "leanmr" / "dot-notation"
+    # Removed ownership can create a finding only for a path whose final component is a Mathlib
+    # namespace name: `find_violations` flags a candidate only when its namespace is a Mathlib name
+    # AND the path is not owned, so dropping a path whose tail is not such a name changes no finding
+    # anywhere, and the scoped, changed-files-only check stays sound. This is judgeable only once the
+    # Mathlib namespace set is cached (`dot_notation_scoped.py` writes it); a removal we cannot show
+    # to be inert keeps the official whole-tree check.
+    inert_removal = bool(removed) and keys is not None
+    if inert_removal:
+        names = _cached_mathlib_names(ctx.official.SCRIPTS, cache, keys[0].decode())
+        inert_removal = names is not None and not any(path and path[-1] in names for path in removed)
+    if keys is not None and (base_owned <= now_owned or inert_removal):
         args = [*common, "--only-modules", ctx.modules_file, "--base-source-root", library]
-        try:
-            keys = ctx.git(
-                "rev-parse", f"{ctx.merge_base}:lake-manifest.json", f"{ctx.merge_base}:{ctx.library}"
-            ).split()
-        except subprocess.CalledProcessError:
-            return [*map(str, official), *map(str, args)], None
-        cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "leanmr" / "dot-notation"
-        added = json.dumps(sorted(map(list, now_owned - base_owned)))
         scoped = [
             sys.executable,
             HERE / "dot_notation_scoped.py",
             ctx.official.SCRIPTS,
             cache,
             *(k.decode() for k in keys),
-            added,
+            json.dumps(sorted(map(list, added))),
+            json.dumps(sorted(map(list, removed))),
         ]
         return [*map(str, scoped), "--", *map(str, args)], None
+    if base_owned <= now_owned:
+        # Ownership is unchanged or only added, but there is no merge-base key to cache against:
+        # run the official lint over --only-modules, as before.
+        args = [*common, "--only-modules", ctx.modules_file, "--base-source-root", library]
+        return [*map(str, official), *map(str, args)], None
     if ctx.selected["mode"] != "scoped":
         return [*map(str, official), *map(str, common)], None
     tmp = tempfile.TemporaryDirectory(prefix="local-dot-notation-")

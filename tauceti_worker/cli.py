@@ -197,6 +197,7 @@ environment (each flag overrides its matching variable; full reference linked be
   TAUCETI_CODEX_AUTO_REFRESH=1  renew an expired Codex token (only if nothing else uses auth.json; docs/quota.md)
   TAUCETI_CODEX_REFRESH_PLANS  comma-separated Codex plans that may be renewed beyond the built-in list (see docs/quota.md)
   TAUCETI_CLAUDE_USAGE_CREDENTIALS  a second Claude login read for usage only (agents on a setup-token)
+  TAUCETI_CLAUDE_USAGE_PROBE=1  read a setup-token's usage from one tiny Claude request (docs/quota.md)
   TAUCETI_FULL_QUALITY=1 same as --full-quality
   TAUCETI_ACCOUNT        default for --account (require a specific Codex account)
   TAUCETI_GITHUB_ACCOUNT default for --github-account (select the GitHub login)

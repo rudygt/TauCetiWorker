@@ -31,7 +31,7 @@ from uuid import uuid4
 
 from . import oauth as credential_refresh
 from .config import Config, log
-from .constants import AGY_CMD, ALLOWED_TASKS, AUTHORING_DEFAULTS, POLL, SANDBOX_DEFAULT
+from .constants import AGY_CMD, ALLOWED_TASKS, AUTHORING_DEFAULTS, CLAUDE_CMD, POLL, SANDBOX_DEFAULT
 from .github import GitHubError
 
 
@@ -67,6 +67,8 @@ USAGE_RETRY_AFTER_SANITY_S = 24 * 3600
 # {until, wait, code}. The on-disk record is what other callers see; this keeps the protection when the
 # cache directory cannot be written.
 _COOLDOWNS: dict[tuple[str, str, str], dict] = {}
+# When this process last sent a usage probe, by marker path: the interval holds where no marker can be written.
+_CLAUDE_PROBES: dict[str, float] = {}
 
 # Tolerance on a Claude reset clock that reads as already elapsed. Inside it we still treat the window
 # as live (it is about to roll); beyond it the endpoint is describing a window that has already ended,
@@ -80,6 +82,16 @@ CLAUDE_RESET_SKEW_S = 60
 # a credential that cannot be rotated at all must not turn into a request flood.
 CLAUDE_REFRESH_SKEW_S = 5400
 CLAUDE_REFRESH_RETRY_S = 600
+# The opt-in usage probe ($TAUCETI_CLAUDE_USAGE_PROBE, see Quota._probe_claude_usage): one minimal model
+# request, whose rate-limit headers state the usage a setup-token may not ask the usage endpoint for. The
+# interval bounds what it can spend whatever happens to its answer; a stored answer lasts QUOTA_TTL.
+CLAUDE_USAGE_PROBE_MODEL = "haiku"
+CLAUDE_USAGE_PROBE_INTERVAL_S = 600
+CLAUDE_USAGE_PROBE_TIMEOUT_S = 45
+# How long a token's HTTP 403 stands in for asking again, while the probe answers for it. Repeating the
+# question gets the endpoint's rate limit (HTTP 429), and a token's scope does not change; the bound is for
+# a 403 that was not about scope.
+CLAUDE_USAGE_FORBIDDEN_S = 24 * 3600
 
 # The same two bounds for the operator's Codex credential. An isolated worker's codex holds a
 # placeholder refresh token and cannot renew mid-round, so the skew has to outlast any
@@ -699,6 +711,50 @@ def _claude_unauthorized(prov: Provider) -> bool:
     """Whether this verdict is the usage endpoint refusing our credential, as opposed to any of the
     other ways a read fails. Only this one is worth answering with a credential rotation."""
     return bool(prov.error and prov.error.startswith("claude usage HTTP 401"))
+
+
+def _claude_forbidden(prov: Provider) -> bool:
+    """Whether the usage endpoint answered HTTP 403, as it does for a setup-token (inference scope only)."""
+    return bool(prov.error and prov.error.startswith("claude usage HTTP 403"))
+
+
+def _claude_probe_windows(token: str) -> object:
+    """`rate_limit_info.unifiedWindows` from one minimal Claude request made with `token`, or None.
+
+    The request authenticates with exactly this token: a private config directory and an environment
+    without API settings keep any other login, and the operator's hooks, plugins and MCP servers, out of
+    it. The event is read whatever the exit status, since a request refused at the limit still states
+    the windows. Raises OSError or subprocess.SubprocessError when Claude cannot be run to an answer."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_")) and k not in {"CLAUDECODE", "CLAUDE_ENV_FILE"}
+    }
+    argv = [*(shlex.split(CLAUDE_CMD) or ["claude"]), "-p", "--output-format", "stream-json", "--verbose"]
+    argv += ["--model", CLAUDE_USAGE_PROBE_MODEL, "--max-turns", "1", "--tools", "", "--strict-mcp-config"]
+    argv += ["--setting-sources", "", "--no-session-persistence", "--system-prompt", "Reply OK."]
+    with tempfile.TemporaryDirectory(prefix="tauceti-claude-usage-", ignore_cleanup_errors=True) as tmp:
+        env.update(CLAUDE_CODE_OAUTH_TOKEN=token, CLAUDE_CONFIG_DIR=tmp, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+        out = subprocess.run(
+            argv,
+            input="OK",
+            env=env,
+            cwd=tmp,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=CLAUDE_USAGE_PROBE_TIMEOUT_S,
+        ).stdout
+    windows = None
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "rate_limit_event":
+            windows = _as_dict(event.get("rate_limit_info")).get("unifiedWindows") or windows
+    return windows
 
 
 def _claude_readings(payload: dict, now: float | None = None) -> list[Reading]:
@@ -2920,7 +2976,8 @@ class Quota:
         spends. A dashboard refresh, `tauceti status`, and an `auto` selection that ends up picking
         codex must all be able to call this without making a Claude request.
 
-        `renew` is the one exception, and it is opt-in per caller rather than a property of the read.
+        `renew` is the one exception, and it is opt-in per caller rather than a property of the read. (It
+        also permits the usage probe, which does spend, where the operator enabled that.)
         Rotating an access token spends no quota, but it consumes a single-use refresh token and
         rewrites the operator's credential file, which is not something an inspection command may do
         behind their back. Only callers that are about to act on the verdict pass it: the loop driver
@@ -2967,7 +3024,15 @@ class Quota:
         # Account cooldown identity is deliberately stable across token refreshes.
         fp = self._fingerprint(oauth.get("accessToken"))
         account = self._claude_account_key(oauth)  # from the same snapshot as the token it fetches with
-        prov, _readings = self._claude_pass(fp, oauth.get("accessToken"), refresh=refresh, account=account)
+        probing = renew and self._claude_probe_enabled()
+        if probing and self._claude_may_not_read_usage(oauth, fp):
+            prov = self._probe_claude_usage(fp, oauth.get("accessToken"), account, refresh=refresh) or Provider(
+                "claude", False, None, error="claude usage HTTP 403 (token may not read usage; no usage probe answer)"
+            )
+        else:
+            prov, _readings = self._claude_pass(fp, oauth.get("accessToken"), refresh=refresh, account=account)
+            if probing and _claude_forbidden(prov):
+                prov = self._probe_claude_usage(fp, oauth.get("accessToken"), account, refresh=refresh) or prov
         if renew and _claude_unauthorized(prov):
             # The stored expiry said the token was live and the endpoint disagreed — a clock skew, a
             # server-side revocation, or a credential rotated behind our back. Believe the endpoint over
@@ -2985,6 +3050,83 @@ class Quota:
                         fp, oauth.get("accessToken"), refresh=True, account=self._claude_account_key(oauth)
                     )
         return prov
+
+    def _claude_probe_enabled(self) -> bool:
+        """Whether the operator lets this worker spend a request to learn its usage: see
+        _probe_claude_usage. Not with a separate usage login, since the endpoint then refused that login
+        and not the agents' token, and not with API billing, which has no plan windows."""
+        return (
+            os.environ.get("TAUCETI_CLAUDE_USAGE_PROBE") == "1"
+            and os.environ.get("TAUCETI_CLAUDE_BILLING") != "api"
+            and not getattr(self, "_cache_only", False)
+            and claude_usage_credentials() is None
+        )
+
+    def _claude_forbidden_path(self, fp: str | None) -> Path:
+        return self._usage_dir("claude") / f"forbidden-claude-{fp or 'none'}.json"
+
+    def _claude_may_not_read_usage(self, oauth: dict, fp: str | None) -> bool:
+        """Whether the usage endpoint is known to refuse this token: its recorded scopes lack user:profile,
+        or the endpoint answered it with HTTP 403 within CLAUDE_USAGE_FORBIDDEN_S."""
+        scopes = oauth.get("scopes")
+        if isinstance(scopes, list) and scopes and "user:profile" not in scopes:
+            return True
+        at = _as_dict(_read_json_file(self._claude_forbidden_path(fp))).get("at")
+        return bool(_finite_num(at) and 0 <= time.time() - at < CLAUDE_USAGE_FORBIDDEN_S)
+
+    def _probe_claude_usage(
+        self, fp: str | None, tok: str | None, account: str | None, *, refresh: bool = False
+    ) -> Provider | None:
+        """The verdict from one minimal model request, for a token the usage endpoint refuses with HTTP
+        403, or None when there is no reading to give.
+
+        A setup-token carries the inference scope only, so the endpoint never answers for it. Its model
+        responses do state both gating windows, and an agent's stream is already read for them
+        (note_claude_stream_windows), but the first agent needs a reading before it may launch.
+
+        This SPENDS quota, so it is off unless the operator sets $TAUCETI_CLAUDE_USAGE_PROBE=1, and only
+        callers about to act on the verdict reach it (see _claude_read's `renew`), never `status` or the
+        dashboard. It runs under the endpoint fetcher's lock, at most once per
+        CLAUDE_USAGE_PROBE_INTERVAL_S and account. Its reading is stored and judged like an agent's stream
+        reading, and a stored one is reused, or outlives a failed probe, exactly as with the endpoint. An
+        answer without both windows is no reading."""
+        if not tok or not fp:
+            return None
+        with self._usage_lock(account or fp, fp):
+            stored = None
+            cached = self._cached_claude(fp)  # perhaps a sibling's, stored while we waited for the lock
+            if cached is not None:
+                stored = self._with_model_refusal("claude", self._from_cached_claude(cached)[0])
+                recent = time.time() - cached[1] < CLAUDE_USAGE_REFRESH_S
+                if not refresh or (recent and (stored.available or (stored.next_eligible or 0) > time.time())):
+                    return stored
+            marker = self._usage_dir("claude") / f"probe-claude-{self._fingerprint(account or fp)}.json"
+            now = time.time()
+            for last in (_CLAUDE_PROBES.get(str(marker)), _as_dict(_read_json_file(marker)).get("at")):
+                if _finite_num(last) and 0 <= now - last < CLAUDE_USAGE_PROBE_INTERVAL_S:
+                    return stored
+            _CLAUDE_PROBES[str(marker)] = now
+            try:
+                marker.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                _write_json_atomic(marker, {"at": now})
+            except OSError:
+                pass  # this process still honors the interval
+            try:
+                windows = _claude_probe_windows(tok)
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                # Never the exception text: a timeout's names the whole command line.
+                log(f"claude quota: usage probe failed ({type(e).__name__})")
+                return stored
+            observed_at = time.time()
+            payload = _claude_stream_payload(windows, observed_at)
+            if payload is None:
+                log("claude quota: usage probe returned no session and weekly usage")
+                return stored
+            readings = _claude_readings(payload, observed_at)
+            valid_until = _claude_valid_until(readings, observed_at)
+            if valid_until is not None:
+                self._store_raw("claude", payload, fp, valid_until, observed_at, source="claude-probe")
+            return self._with_model_refusal("claude", self._claude_provider(readings, now=observed_at))
 
     def _claude_launch_credential_unusable(self) -> str | None:
         """Why the agents cannot launch, when a usage login answers for them and their own credential
@@ -3083,6 +3225,11 @@ class Quota:
         # survives into. Always name the status code: an auth failure, a rate-limited endpoint and a
         # server error are different problems with different fixes, and none of them is "usage unknown".
         if code != 200 or not payload:
+            if code == 403 and self._claude_probe_enabled():
+                try:
+                    _write_json_atomic(self._claude_forbidden_path(fp), {"at": observed_at})
+                except OSError:
+                    pass  # the endpoint is then asked, and refuses, again
             self._start_cooldown("claude", account, code, retry_after, fp)
             retry_after = retry_after or self._cooldown("claude", account, fp)[0] or None
             if code == 401:

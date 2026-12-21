@@ -229,7 +229,29 @@ the keyring's token, and that login needs `codex login` again.
 A `claude setup-token` token lasts a year and never rotates, which suits an
 unattended worker, but it carries the inference scope only: the usage endpoint
 refuses it with HTTP 403, so a worker whose only credential is that token has no
-usage reading and starts no Claude work.
+usage reading and starts no Claude work. There are two ways to give it one: the
+usage probe, which needs only that token, or a separate usage login.
+
+### The usage probe
+
+`TAUCETI_CLAUDE_USAGE_PROBE=1` lets the worker read usage from a model response,
+which states the session and weekly windows whatever the token's scope. When the
+usage endpoint refuses the token and no recent reading is stored, a worker about
+to start a round sends one Haiku request of a few hundred tokens with the agents'
+token, and paces against the windows it reports. The request counts against the
+plan. It is sent at most once every ten minutes per account, and a stored reading
+lasts up to an hour or until a window resets; while agents run, their own
+responses keep it current. `tauceti status`, `tauceti doctor` and the dashboard
+never send it: they show the stored reading, or the endpoint's refusal when there
+is none. An answer without both windows leaves Claude unavailable.
+
+The token goes in `$CLAUDE_CONFIG_DIR/.credentials.json` as described below. With
+its `scopes` recorded there (`["user:inference"]`), the worker does not ask the
+usage endpoint before a round; without them it asks once a day, because a token
+that keeps asking is answered HTTP 429. The probe is not used with a separate
+usage login or with API billing.
+
+### A separate usage login
 
 `TAUCETI_CLAUDE_USAGE_CREDENTIALS` names a second credential for the same
 account, from an ordinary `claude` sign-in: either a Claude config directory or

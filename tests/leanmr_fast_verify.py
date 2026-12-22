@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -660,6 +661,95 @@ class TestFastVerify(unittest.TestCase):
             json.loads((cache_dir / "outputs/ro_fixture" / f"{dep_hash}.json").read_text())["data"],
             f"{ltar_hash}.ltar",
         )
+
+
+class TestRemoteBuild(unittest.TestCase):
+    """lake_build: a long build moves to the round's remote server; the verdict stays with the build here."""
+
+    LAKE = """#!/bin/sh
+n=$(cat {tmp}/runs 2>/dev/null || echo 0); echo $((n + 1)) > {tmp}/runs
+if [ $n = 0 ] && [ -n "$SLOW" ]; then sleep 300 & echo $! > {tmp}/child; wait; fi
+exit ${{CODE:-0}}
+"""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-remote-build-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "lake").write_text(self.LAKE.format(tmp=self.tmp))
+        (self.tmp / "lake").chmod(0o755)
+        self.asked: list[dict] = []
+        self.reply: dict | Exception = {"ok": True, "built": 3, "installed": 3}
+
+    def build(self, engine: str = "remote", targets=("+T.A",), **env: str) -> tuple[int, str]:
+        """The exit status of the build and what it printed."""
+        import leanboost.session
+
+        def rpc(session, req, timeout):
+            if req["op"] == "ping":
+                return {"ok": True, "engine": engine}
+            self.asked.append(req)
+            if isinstance(self.reply, Exception):
+                raise self.reply
+            return self.reply
+
+        environ = {
+            **os.environ,
+            "PATH": f"{self.tmp}:{os.environ['PATH']}",
+            "LEANMR_SESSION_DIR": str(self.tmp),
+            "LEANMR_VERIFY_REMOTE_AFTER": "1",
+            **env,
+        }
+        ctx = SimpleNamespace(merge_base="f" * 40)
+        with (
+            patch.object(leanboost.session, "session_rpc", rpc),
+            patch.dict(os.environ, {"PATH": environ["PATH"]}),
+            patch("sys.stdout", new_callable=io.StringIO) as out,
+        ):
+            try:
+                fast_verify.lake_build(ctx, list(targets), environ)
+                return 0, out.getvalue()
+            except subprocess.CalledProcessError as error:
+                return error.returncode, out.getvalue()
+
+    def runs(self) -> int:
+        return int((self.tmp / "runs").read_text())
+
+    def test_a_short_build_stays_here(self) -> None:
+        self.assertEqual(self.build()[0], 0)
+        self.assertEqual((self.runs(), self.asked), (1, []))
+
+    def test_a_short_failure_is_the_verdict(self) -> None:
+        self.assertEqual(self.build(CODE="3")[0], 3)
+        self.assertEqual((self.runs(), self.asked), (1, []))
+
+    def test_a_long_build_moves_and_the_build_here_decides(self) -> None:
+        code, out = self.build(SLOW="1", CODE="1")
+        self.assertEqual(code, 1)  # the remote reported success
+        self.assertEqual(self.runs(), 2)
+        self.assertEqual((self.asked[0]["targets"], self.asked[0]["base"]), (["+T.A"], "f" * 40))
+        self.assertIn("3 compiled, 3 fetched", out)
+        child = Path(f"/proc/{(self.tmp / 'child').read_text().strip()}/stat")
+        deadline = time.monotonic() + 5
+        while child.exists() and ") Z " not in child.read_text():
+            self.assertLess(time.monotonic(), deadline, "a process of the stopped build is still running")
+            time.sleep(0.02)
+
+    def test_a_remote_that_fails_leaves_the_build_here(self) -> None:
+        for reply in ({"ok": False, "error": "no space"}, ConnectionError("gone")):
+            (self.tmp / "runs").unlink(missing_ok=True)
+            self.reply = reply
+            code, out = self.build(SLOW="1")
+            self.assertEqual((code, self.runs()), (0, 2))
+            self.assertIn("building here", out)
+
+    def test_only_a_remote_session_takes_builds(self) -> None:
+        for env in ({"engine": "local"}, {"LEANMR_VERIFY_REMOTE_AFTER": "0"}, {"targets": ()}):
+            (self.tmp / "runs").unlink(missing_ok=True)
+            with patch.object(fast_verify.subprocess, "Popen", side_effect=AssertionError("not timed")):
+                with patch.object(fast_verify.subprocess, "run") as run:
+                    self.build(**env)
+            run.assert_called_once()
+        self.assertEqual(self.asked, [])
 
 
 class TestInterfaceCutoff(unittest.TestCase):

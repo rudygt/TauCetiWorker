@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -48,6 +49,9 @@ BOUNDARY = re.compile(r"(?m)^\s*(?:public\s+)?import\s+(?:TauCetiRoadmap|TauCeti
 MAX_TARGETS = 10_000
 HEADER_PREFIX = 16_384
 GRAPH_CACHE_ENTRIES = 4
+# Most builds end well before this; one that does not has many modules to compile, or a heavy one.
+REMOTE_AFTER_SECONDS = 45.0
+REMOTE_BUILD_SECONDS = 7200.0
 
 
 def run_official(argv: list[str]) -> None:
@@ -588,6 +592,104 @@ def _inert_cutoff(ctx: Context, affected: list[str]) -> bool:
         return False
 
 
+def _remote_after(env: dict) -> float:
+    """Seconds a build may run here before the round's remote server takes it over; 0 turns that off."""
+    try:
+        return max(0.0, float(env.get("LEANMR_VERIFY_REMOTE_AFTER", "") or REMOTE_AFTER_SECONDS))
+    except ValueError:
+        return REMOTE_AFTER_SECONDS
+
+
+def _remote_session(env: dict) -> Path | None:
+    """The round's leanboost session when it runs Lean on a remote server."""
+    directory = env.get("LEANMR_SESSION_DIR")
+    if not directory:
+        return None
+    try:
+        from leanboost.session import session_rpc
+
+        return Path(directory) if session_rpc(Path(directory), {"op": "ping"}, 5.0).get("engine") == "remote" else None
+    except Exception:
+        return None  # no session, or a leanboost without one: build here
+
+
+def _stop_build(proc: subprocess.Popen) -> None:
+    """Stop `lake build` and the Lean processes under it. Lake takes a module as built only once its trace is
+    written, after all its outputs, so the next build compiles what this one was compiling."""
+    todo, tree = [proc.pid], []
+    while todo:
+        pid = todo.pop()
+        tree.append(pid)
+        for listing in Path(f"/proc/{pid}/task").glob("*/children"):
+            try:
+                todo += map(int, listing.read_text().split())
+            except OSError:
+                continue
+    for pid in tree:  # Lake first, so that it starts nothing else
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            continue
+    proc.wait()
+
+
+def _build_on_remote(ctx: Context, targets: list[str], session: Path) -> None:
+    """Have the remote server build `targets` and put the outputs into this checkout's Lake cache."""
+    from leanboost.session import session_rpc
+
+    print(f"leanmr-verify: long build; the remote server takes over ({len(targets)} module(s))", flush=True)
+    began = time.monotonic()
+    request = {"op": "build", "targets": targets, "base": ctx.merge_base, "timeout": REMOTE_BUILD_SECONDS}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        reply = pool.submit(session_rpc, session, request, REMOTE_BUILD_SECONDS + 900.0)
+        while True:
+            try:
+                result = reply.result(timeout=60.0)
+                break
+            except concurrent.futures.TimeoutError:
+                if reply.done():  # the request itself timed out
+                    result = {"error": "no answer from the session"}
+                    break
+                print(f"leanmr-verify: remote build running for {time.monotonic() - began:.0f}s", flush=True)
+            except Exception as exc:
+                result = {"error": f"{type(exc).__name__}: {exc}"}
+                break
+    if result.get("ok"):
+        print(
+            f"leanmr-verify: remote build finished in {time.monotonic() - began:.0f}s: {result.get('built')} compiled, "
+            f"{result.get('installed')} fetched; Lake checks them here",
+            flush=True,
+        )
+    else:
+        print(f"leanmr-verify: no remote build ({result.get('error')}); building here", flush=True)
+
+
+def lake_build(ctx: Context, targets: list[str], env: dict) -> None:
+    """`lake build --iofail` of these targets, or of the default ones when there are none.
+
+    A build that takes long moves to the round's remote server, when there is one. The remote only fills
+    the Lake cache: the build here that follows gives the verdict and the messages, and compiles whatever the
+    remote did not deliver."""
+    command = ["lake", "build", "--iofail", *targets]
+    after = _remote_after(env)
+    session = _remote_session(env) if targets and after else None
+    if session is not None:
+        proc = subprocess.Popen(command, env=env)
+        try:
+            code = proc.wait(timeout=after)
+        except subprocess.TimeoutExpired:
+            _stop_build(proc)
+            _build_on_remote(ctx, targets, session)
+        except BaseException:
+            _stop_build(proc)
+            raise
+        else:
+            if code:
+                raise subprocess.CalledProcessError(code, command)
+            return
+    subprocess.run(command, env=env, check=True)
+
+
 def build(ctx: Context) -> None:
     """Build the changed modules and affected importers using module-system wave early-cutoff.
 
@@ -605,7 +707,7 @@ def build(ctx: Context) -> None:
         targets = ["+" + module for module in ctx.modules]
         ctx.build_scope = len(ctx.modules)
         ctx.build_waves = 1
-        subprocess.run(["lake", "build", "--iofail", *targets], env=build_env, check=True)
+        lake_build(ctx, targets, build_env)
         return
     if not affected:
         ctx.build_scope = 0
@@ -621,7 +723,7 @@ def build(ctx: Context) -> None:
         targets = ["+" + module for module in affected] if len(affected) <= MAX_TARGETS else []
         if not targets:
             require_space_for_full_build(ctx.root, ctx.library, build_env)
-        subprocess.run(["lake", "build", "--iofail", *targets], env=build_env, check=True)
+        lake_build(ctx, targets, build_env)
         return
 
     prop_imp, priv_imp, all_imp = ctx.current_importers
@@ -631,7 +733,7 @@ def build(ctx: Context) -> None:
 
     def run_lake(modules: list[str]) -> None:
         targets = ["+" + module for module in modules]
-        subprocess.run(["lake", "build", "--iofail", *targets], env=build_env, check=True)
+        lake_build(ctx, targets, build_env)
 
     # Wave 0: build only the PR's changed modules first. With no changed module (a pure deletion)
     # there is nothing to build here, and an empty target list would make Lake build everything.

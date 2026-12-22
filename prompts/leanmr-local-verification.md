@@ -1,36 +1,53 @@
 ### Local verification
 
-The round keeps a warm Lean session that answers questions about one proof step in about a tenth of a
-second. Ask it what a step has to prove before you write the step:
+The round keeps a warm Lean session. Give its commands short names first, once:
+
+```bash
+cat > __LEANMR_NAMES__ <<'EOF'
+leanmr-check() { __LEANMR_CHECK__ "$@"; }
+leanmr-goals() { __LEANMR_GOALS__ "$@"; }
+leanmr-try() { __LEANMR_TRY__ "$@"; }
+leanmr-lookup() { __LEANMR_LOOKUP__ "$@"; }
+EOF
+```
+
+Every command you run starts a new shell, so load the names in each one that uses them:
+`. __LEANMR_NAMES__; leanmr-check <File.lean>`. The examples below leave that part out.
+
+Ask the session what a proof step has to prove before you write the step:
 
 1. **Sketch.** Write the statement and the main steps, with `sorry` for each proof still missing, and run
-   `__LEANMR_CHECK__ <File.lean>` once. To repair a proof, start from the line of its first error instead (for
+   `leanmr-check <File.lean>` once. To repair a proof, start from the line of its first error instead (for
    `unsolved goals`, put `sorry` where the missing step belongs).
-2. **Read the goal.** `__LEANMR_GOALS__ <File.lean> <LINE>` prints the hypotheses and goals before and after
+2. **Read the goal.** `leanmr-goals <File.lean> <LINE>` prints the hypotheses and goals before and after
    the tactic on that line, a `sorry` or a failing tactic included.
-3. **Try candidates on it** without editing the file: `__LEANMR_TRY__ <File.lean> <LINE> '<tactic>' '<tactic>'`
-   (for example `__LEANMR_TRY__ TauCeti/Topology/CompactOpen.lean 42 'simp [hx]' 'exact?'`) runs each in place of
+3. **Try candidates on it** without editing the file: `leanmr-try <File.lean> <LINE> '<tactic>' '<tactic>'`
+   (for example `leanmr-try TauCeti/Topology/CompactOpen.lean 42 'simp [hx]' 'exact?'`) runs each in place of
    the tactic there, side by side from the same goals. It stops at the first that closes them; if none does, it
    prints the goals each one leaves or its error. When you expect a library lemma, include `exact?`, `apply?` or
    `rw?`: they search from the goal itself, take some seconds, and print the proof or the partial steps they found.
-4. **Edit** the file with what worked, go to the next gap, and run `__LEANMR_CHECK__` when the proof is complete.
+4. **Edit** the file with what worked, go to the next gap, and run `leanmr-check` when the proof is complete.
 
 Do not guess at a step by editing the file and checking it again and again: goals and try show why it fails.
 
 - `<LINE>` means the first tactic on the line. In `have h : P := by simp` that is the whole `have`; to work on
-  the proof after `by`, give its column, counted from 0: `__LEANMR_GOALS__ <File.lean> <LINE> <COL>` and
-  `__LEANMR_TRY__ <File.lean> <LINE> '<tactic>' --col <COL>`. Goals prints the `line:col` it used.
+  the proof after `by`, give its column, counted from 0: `leanmr-goals <File.lean> <LINE> <COL>` and
+  `leanmr-try <File.lean> <LINE> '<tactic>' --col <COL>`. Goals prints the `line:col` it used.
 - Write tactics of several lines to a file as they would stand in the proof, with a line of just `---` between two
   of them, and pass `--tactics <file>` instead of quoting them.
 - Goals and try read the file as it is on disk.
 
-`__LEANMR_CHECK__` takes each file you edited (for example `__LEANMR_CHECK__ TauCeti/Topology/CompactOpen.lean`).
+The first call on a file starts Lean with that file's imports, which takes from a few seconds to a minute; so does
+the first one after its imports change or are rebuilt. Wait for it: the calls after it reuse that Lean. Goals and
+try then answer in about a tenth of a second in the declaration you last checked, and most checks take under five
+seconds.
+
+`leanmr-check` takes each file you edited (for example `leanmr-check TauCeti/Topology/CompactOpen.lean`).
 It re-checks the file against its already
 built imports and prints `file:line:col: severity: message` lines. It elaborates again only from
 your first edited declaration, and only the edited proof when you keep its statement, so an edit
-at the end of a file checks in well under a second and an edit inside one proof costs about as
-long as that proof. Warnings count as failures because TauCeti builds with `warningAsError`. It applies the edits Lean
-spells out itself (unused simp arguments, deprecated names with their replacement, `Try this` character
+inside one proof costs about as long as that proof. Warnings count as failures because TauCeti builds
+with `warningAsError`. It applies the edits Lean spells out itself (unused simp arguments, deprecated names with their replacement, `Try this` character
 diffs), keeps them only if the re-check adds no diagnostic, and prints a `fixed:` line for each: re-read
 those lines before you edit near them. For an unknown identifier or constant it prints the closest
 Mathlib and Tau Ceti theorem names (`did you mean ...`).
@@ -40,12 +57,12 @@ the modules that import it (`grep -rlE "import (all )?TauCeti.Topology.CompactOp
 
 Before you write a declaration, and again when you review your diff for Mathlib and Tau Ceti
 duplicates, ask the lemma store whether the statement already exists:
-`__LEANMR_LOOKUP__ --file <File.lean> '<statement>'` (for example
-`__LEANMR_LOOKUP__ --file TauCeti/Topology/CompactOpen.lean '∀ x : ℝ, 0 ≤ Real.sqrt x'`). It
+`leanmr-lookup --file <File.lean> '<statement>'` (for example
+`leanmr-lookup --file TauCeti/Topology/CompactOpen.lean '∀ x : ℝ, 0 ≤ Real.sqrt x'`). It
 elaborates the statement against that file's imports and matches it, up to binder names, implicit
 binders and `≥`/`≠` spellings, against every Lean, Mathlib and Tau Ceti theorem, usually in under
-a second once warm. Write every variable as a binder: the file's `variable`s and `open`s do not apply
-(pass `--open NAMESPACE`). `--name SUBSTRING` searches declaration names. A match means reuse it;
+a second once Lean runs with those imports. Write every variable as a binder: the file's `variable`s
+and `open`s do not apply (pass `--open NAMESPACE`). `--name SUBSTRING` searches declaration names. A match means reuse it;
 no match is not proof of novelty, so still search by name and defining formula.
 
 After your last source edit, run the shared local verification once, synchronously. It is

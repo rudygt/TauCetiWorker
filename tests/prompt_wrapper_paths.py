@@ -80,6 +80,7 @@ CALL_SITES = {
     "leanmr-local-verification.md": dict(
         SCOPE_POLICY="ordinary",
         LOCAL_CHECKS="/bin/tauceti-local-checks",
+        LEANMR_NAMES="/tmp/leanmr-names.sh",
         LEANMR_CHECK="/bin/leanmr-check",
         LEANMR_GOALS="/bin/leanmr-goals",
         LEANMR_TRY="/bin/leanmr-try",
@@ -365,6 +366,35 @@ def main():
         check("description command: none on Forgejo", tc.agents.description_command(123) == "")
     filled = fill_prompt(PROMPTS / "pr-outcome.md", **{**CALL_SITES["pr-outcome.md"], "DESCRIPTION_COMMAND": command})
     check("pr-outcome.md: carries the description command", command in filled)
+
+    # 12) A LeanMR round names the session's commands once. Run the prompt's setup block, then each name in a new
+    # shell, as an agent does: it must reach the script behind it with its arguments intact.
+    with tempfile.TemporaryDirectory() as d:
+        scripts = Path(d) / "with space"
+        scripts.mkdir()
+        names = ("leanmr-check", "leanmr-goals", "leanmr-try", "leanmr-lookup")
+        for name in names:
+            (scripts / name).write_text(f"import sys\nprint({name!r}, sys.argv[1:])\n")
+        with (
+            patch.dict(os.environ, TAUCETI_LEANMR="1", TAUCETI_VERIFY_HELPER="0"),
+            patch.object(tc.agents, "wrapper_bin", return_value=str(scripts)),
+        ):
+            text = tc.agents.local_verification("ordinary")
+            path = tc.agents.leanmr_names_file(sys.executable)
+        check("LeanMR prompt: loads the names from the file it writes", f"`. {path}; leanmr-check <File.lean>`" in text)
+        setup, rest = text.split("```bash\n", 1)[1].split("```", 1)
+        check("LeanMR prompt: spells no session command out after the setup", not any(f"/{n}" in rest for n in names))
+        shell = ["bash", "--noprofile", "--norc", "-c"]
+        try:
+            subprocess.run([*shell, setup], check=True)
+            for name in names:
+                ran = subprocess.run(
+                    [*shell, f". {path}; {name} A.lean 4 'simp [hx]; ring'"], capture_output=True, text=True
+                )
+                want = f"{name} ['A.lean', '4', 'simp [hx]; ring']"
+                check(f"LeanMR prompt: {name} runs its script", ran.stdout.strip() == want)
+        finally:
+            Path(path).unlink(missing_ok=True)
 
     print("FAIL" if fails else "PASS")
     return 1 if fails else 0

@@ -7,6 +7,7 @@ import base64
 import contextlib
 import fcntl
 import functools
+import hashlib
 import json
 import os
 import re
@@ -877,6 +878,14 @@ def roadmap_reading(roadmap_dir: str, bubble: bool = False) -> dict[str, str]:
     )
 
 
+def leanmr_names_file(python: str) -> str:
+    """Where a LeanMR round's agent keeps shell functions named after the session's commands, so it need not spell
+    out two absolute paths per call. The name depends on the paths the functions hold: workers of one install write
+    the same file, and two installs do not overwrite each other's."""
+    key = hashlib.sha256(f"{python}\0{wrapper_bin()}".encode()).hexdigest()[:8]
+    return f"/tmp/leanmr-{os.getuid()}-{key}.sh"
+
+
 def local_verification(policy: str, bubble: bool = False) -> str:
     """The shared verification rules and scope recipe every authoring/repair prompt embeds."""
     if policy not in {"ordinary", "full-lint", "lint-repair", "bump"}:
@@ -889,6 +898,7 @@ def local_verification(policy: str, bubble: bool = False) -> str:
                 HERE / "prompts" / "leanmr-local-verification.md",
                 SCOPE_POLICY=policy,
                 LOCAL_CHECKS=local_checks,
+                LEANMR_NAMES=leanmr_names_file(python),
                 LEANMR_CHECK=f'"{python}" "{wrapper_bin()}/leanmr-check"',
                 LEANMR_GOALS=f'"{python}" "{wrapper_bin()}/leanmr-goals"',
                 LEANMR_TRY=f'"{python}" "{wrapper_bin()}/leanmr-try"',

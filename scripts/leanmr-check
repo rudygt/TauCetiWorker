@@ -17,6 +17,7 @@ LEANMR_CHECK_FIX=0 turns this off). An unknown identifier or constant gets the c
 Mathlib and TauCeti theorem names from the checkout's lemma index or the machine-wide lemma store.
 A proof with a failed tactic, an unsolved goal or a `sorry` gets the `leanmr-try` command that tries
 tactics there, for the first two such proofs of a file (LEANMR_CHECK_TRY_HINTS=0 turns this off).
+Lines the project's style check finds too long are errors here too: `leanmr-verify` fails on them.
 """
 
 import importlib.util
@@ -52,6 +53,20 @@ def fallback(root: Path, files: list[Path], why: str) -> int:
     modules = [".".join(Path(relative(root, f)).with_suffix("").parts) for f in files]
     print(f"leanmr-check: {why}; running lake build {' '.join(modules)}", flush=True)
     return subprocess.call(["lake", "build", *modules], cwd=root)
+
+
+def long_lines(root: Path, files: list[Path]) -> bool:
+    """Print the lines `lint-style.sh` rejects for their length, with the script it uses; whether there are any."""
+    spec = importlib.util.find_spec("tauceti_tools")
+    script = Path(spec.origin).parent / "assets" / "scripts" / "long_lines.py" if spec and spec.origin else None
+    if script is None or not script.is_file():
+        return False
+    done = subprocess.run([sys.executable, str(script), *(relative(root, f) for f in files)], cwd=root,
+                          capture_output=True, text=True, check=False)
+    for line in done.stdout.splitlines():
+        place, _, what = line.partition(": ")
+        print(f"{place}: error: {what}", flush=True)
+    return bool(done.stdout.strip())
 
 
 def _nonempty_catalog(path: Path) -> bool:
@@ -97,7 +112,7 @@ def main(argv: list[str]) -> int:
         return 2
     sessions = os.environ.get("LEANMR_SESSION_DIR")
     if not sessions or not leanboost_there():
-        return fallback(root, files, "no live session")
+        return fallback(root, files, "no live session") or int(long_lines(root, files))
     lemma_db = _lemma_db(root)
     env = {
         **os.environ,
@@ -110,8 +125,8 @@ def main(argv: list[str]) -> int:
                *map(str, files)]
     rc = subprocess.call(command, env=env, cwd=root)
     if rc == UNCHECKED:
-        return fallback(root, files, "the round's session could not check these files")
-    return rc
+        rc = fallback(root, files, "the round's session could not check these files")
+    return int(long_lines(root, files)) or rc
 
 
 if __name__ == "__main__":

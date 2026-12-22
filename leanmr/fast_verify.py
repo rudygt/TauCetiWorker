@@ -634,7 +634,8 @@ def _stop_build(proc: subprocess.Popen) -> None:
 
 
 def _build_on_remote(ctx: Context, targets: list[str], session: Path) -> None:
-    """Have the remote server build `targets` and put the outputs into this checkout's Lake cache."""
+    """Have the remote server build `targets` and put the outputs into this checkout's Lake cache. It gets what was
+    compiled here so far, and nothing is compiled here until it is done."""
     from leanboost.session import session_rpc
 
     print(f"leanmr-verify: long build; the remote server takes over ({len(targets)} module(s))", flush=True)
@@ -657,7 +658,7 @@ def _build_on_remote(ctx: Context, targets: list[str], session: Path) -> None:
     if result.get("ok"):
         print(
             f"leanmr-verify: remote build finished in {time.monotonic() - began:.0f}s: {result.get('built')} compiled, "
-            f"{result.get('installed')} fetched; Lake checks them here",
+            f"{result.get('sent', 0)} already compiled here, {result.get('installed')} fetched; Lake checks them here",
             flush=True,
         )
     else:

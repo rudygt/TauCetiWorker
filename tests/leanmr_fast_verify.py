@@ -679,7 +679,7 @@ exit ${{CODE:-0}}
         (self.tmp / "lake").write_text(self.LAKE.format(tmp=self.tmp))
         (self.tmp / "lake").chmod(0o755)
         self.asked: list[dict] = []
-        self.reply: dict | Exception = {"ok": True, "built": 3, "installed": 3}
+        self.reply: dict | Exception = {"ok": True, "built": 3, "installed": 3, "sent": 2}
 
     def build(self, engine: str = "remote", targets=("+T.A",), **env: str) -> tuple[int, str]:
         """The exit status of the build and what it printed."""
@@ -728,7 +728,7 @@ exit ${{CODE:-0}}
         self.assertEqual(code, 1)  # the remote reported success
         self.assertEqual(self.runs(), 2)
         self.assertEqual((self.asked[0]["targets"], self.asked[0]["base"]), (["+T.A"], "f" * 40))
-        self.assertIn("3 compiled, 3 fetched", out)
+        self.assertIn("3 compiled, 2 already compiled here, 3 fetched", out)
         child = Path(f"/proc/{(self.tmp / 'child').read_text().strip()}/stat")
         deadline = time.monotonic() + 5
         with contextlib.suppress(OSError):  # reading the status of a process that is gone

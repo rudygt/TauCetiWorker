@@ -191,6 +191,17 @@ class TestLeanmrCheckWrapper(unittest.TestCase):
         self.assertEqual(out[-2:-1], [f"leanboost-check: {hint}"])  # just before the summary: `| tail` keeps it
         self.assertNotIn(hint, self.run_check("--no-fix", LEANMR_CHECK_TRY_HINTS="0").stdout)
 
+    def test_a_line_the_style_check_rejects_is_an_error_after_the_summary(self) -> None:
+        long = "-- " + "é" * 98
+        self.file.write_text(f"theorem t : True := trivial\n{long}\n", encoding="utf-8")
+        out = self.run_check("--no-fix")
+        self.assertEqual(out.stdout.splitlines()[-1], "Fix.lean:2: error: line has 101 characters, more than 100")
+        self.assertEqual(out.returncode, 1)
+        self.file.write_text(f"theorem t : True := trivial\n{long[:-1]}\n", encoding="utf-8")
+        out = self.run_check("--no-fix")
+        self.assertNotIn("characters", out.stdout)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+
     def test_a_file_the_session_cannot_check_is_built_with_lake(self) -> None:
         self.daemon.unchecked = True
         out = self.run_check("--no-fix")

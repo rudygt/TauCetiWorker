@@ -40,6 +40,9 @@ INDEX_SECONDS = 1800.0  # a checkout's first index on a slower host; later round
 STOP_SECONDS = 15.0
 STALE_SECONDS = 7 * 3600  # longer than a round may run
 SOCKET = "session.sock"
+# The longest socket path leanboost listens on as given: a Unix socket path holds 107 bytes, and it first
+# binds a temporary name up to 12 longer. Past that it listens on an alias in /tmp, where `_request` does not look.
+SOCKET_PATH_MAX = 95
 REMOTE_ENV_KEYS = (
     "LEANBOOST_ENGINE",
     "LEANBOOST_REMOTE",
@@ -164,7 +167,7 @@ def _fresh_session_dir(state: Path) -> Path:
             if old.is_dir() and old.stat().st_mtime < cutoff:
                 shutil.rmtree(old)
     path = root / f"{os.getpid()}-{time.time_ns() // 1_000_000}"
-    if len(os.fsencode(path / SOCKET)) > 100:  # a Unix socket path holds at most 108 bytes
+    if len(os.fsencode(path / SOCKET)) > SOCKET_PATH_MAX:
         return Path(tempfile.mkdtemp(prefix="leanmr-session-"))
     path.mkdir(mode=0o700)
     return path

@@ -83,6 +83,31 @@ def gone(pid, seconds=10.0):
     return True
 
 
+class SessionSocketPath(unittest.TestCase):
+    """The worker must look for the daemon where the installed leanboost listens. It moves the socket of a
+    session directory with a long path; the worker did not, and every round lost its session."""
+
+    def test_leanboost_listens_in_every_session_directory_the_worker_makes(self):
+        try:
+            from leanboost.session import daemon_socket
+        except ImportError:
+            self.skipTest("leanboost needed: the worker's dependency")
+        base = Path(tempfile.mkdtemp(prefix="t-", dir="/tmp"))
+        self.addCleanup(shutil.rmtree, base, True)
+        short = moved = 0
+        for pad in range(1, 60):
+            state = base / ("s" * pad)
+            state.mkdir()
+            sessions = leanmr_session._fresh_session_dir(state)
+            self.addCleanup(shutil.rmtree, sessions, True)
+            self.assertEqual(daemon_socket(sessions), sessions / leanmr_session.SOCKET)
+            if state in sessions.parents:
+                short += 1
+            else:
+                moved += 1
+        self.assertTrue(short and moved, (short, moved))  # both sides of the limit were tried
+
+
 class LeanMRSessionMount(unittest.TestCase):
     def setUp(self):
         ok, reason = capability()
@@ -279,7 +304,7 @@ class LeanMRSessionMount(unittest.TestCase):
             daemon_env = json.loads((self.root / "daemon-env.json").read_text())
             self.assertEqual(daemon_env.get(leanmr_session.CONFIG), os.devnull)
             self.assertNotIn("LEANBOOST_ENGINE", daemon_env)
-            run = self.agent(agent_prefix(), 'python3 -c \'import os; print(os.environ.get("LEANBOOST_CONFIG"))\'')
+            run = self.agent(agent_prefix(), "python3 -c 'import os; print(os.environ.get(\"LEANBOOST_CONFIG\"))'")
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(run.stdout.strip(), os.devnull)
 

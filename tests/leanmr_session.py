@@ -36,6 +36,10 @@ STUB_DAEMON = r"""
 import json, os, socket, sys, time
 from pathlib import Path
 args = sys.argv[1:]
+if args[0] == "remote":
+    root = Path(args[args.index("--root") + 1])
+    (root / "remote-setup.json").write_text(json.dumps({"argv": args, "target": os.environ.get("LEANBOOST_REMOTE")}))
+    sys.exit(int(os.environ.get("STUB_REMOTE_EXIT", "0")))
 sessions, root = Path(args[args.index("--session-dir") + 1]), Path(args[args.index("--root") + 1])
 (root / "pid").write_text(str(os.getpid()))
 (root / "daemon-env.json").write_text(
@@ -262,6 +266,7 @@ class LeanMRSessionMount(unittest.TestCase):
                 "TAUCETI_LEANBOOST_REMOTE": "worker@example.invalid",
                 "TAUCETI_LEANBOOST_REMOTE_SSH": "ssh -i /nonexistent/key",
                 "TAUCETI_LEANBOOST_REMOTE_BACKEND": "firecracker",
+                "TAUCETI_LEANBOOST_REMOTE_ARTIFACTS": "https://cache.example.invalid/artifacts",
                 "TAUCETI_SHARED_MATHLIB_KEY": "a" * 64,
             }
         )
@@ -272,6 +277,12 @@ class LeanMRSessionMount(unittest.TestCase):
                 self.assertEqual(daemon_env.get("LEANBOOST_REMOTE"), "worker@example.invalid")
                 self.assertEqual(daemon_env.get("LEANBOOST_REMOTE_SSH"), "ssh -i /nonexistent/key")
                 self.assertEqual(daemon_env.get("LEANBOOST_REMOTE_BACKEND"), "firecracker")
+                self.assertEqual(
+                    daemon_env.get("LEANBOOST_REMOTE_ARTIFACTS"), "https://cache.example.invalid/artifacts"
+                )
+                setup = json.loads((self.root / "remote-setup.json").read_text())
+                self.assertEqual(setup["argv"][:2], ["remote", "setup"])
+                self.assertEqual(setup["target"], "worker@example.invalid")
                 for key in leanmr_session.REMOTE_ENV_KEYS:
                     self.assertNotIn(key, self.env)
                 self.assertEqual(self.env.get(leanmr_session.NO_START), "1")
@@ -286,6 +297,17 @@ class LeanMRSessionMount(unittest.TestCase):
                 self.assertEqual(agent_remote.get("LEANBOOST_SESSION_NO_START"), "1")
         self.assertNotIn(leanmr_session.NO_START, self.env)
         self.assertTrue(any("remote=worker@example.invalid" in line for line in self.logs))
+
+    def test_a_round_runs_lean_here_when_the_remote_is_not_usable(self):
+        self.env.update({"TAUCETI_LEANBOOST_REMOTE": "worker@example.invalid", "STUB_REMOTE_EXIT": "1"})
+        with patch.object(leanmr_session, "native", return_value=None) as native:
+            with patch.object(leanmr_session, "_start_native_background"), self.session():
+                native.assert_called_once()
+                daemon_env = json.loads((self.root / "daemon-env.json").read_text())
+                for key in ("LEANBOOST_ENGINE", "LEANBOOST_REMOTE"):
+                    self.assertNotIn(key, daemon_env)
+                self.assertEqual(self.env.get(leanmr_session.NO_START), "1")
+        self.assertTrue(any("is not usable (exit 1" in line for line in self.logs), self.logs)
 
     def test_remote_env_is_scrubbed_even_when_leanmr_is_disabled(self):
         self.env["TAUCETI_LEANMR"] = "0"

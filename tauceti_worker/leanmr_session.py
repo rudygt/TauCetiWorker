@@ -35,6 +35,7 @@ SESSION = "LEANMR_SESSION_DIR"
 ROOT = "LEANMR_ROOT"
 NO_START = "LEANBOOST_SESSION_NO_START"
 CONFIG = "LEANBOOST_CONFIG"
+REMOTE_SETUP_SECONDS = 1200  # a Mathlib bump: the server downloads and unpacks all of it
 READY_SECONDS = 60.0
 INDEX_SECONDS = 1800.0  # a checkout's first index on a slower host; later rounds rescan only what was rebuilt
 STOP_SECONDS = 15.0
@@ -50,11 +51,13 @@ REMOTE_ENV_KEYS = (
     "LEANBOOST_REMOTE_BACKEND",
     "LEANBOOST_REMOTE_DIR",
     "LEANBOOST_REMOTE_TOKEN",
+    "LEANBOOST_REMOTE_ARTIFACTS",
     "TAUCETI_LEANBOOST_REMOTE",
     "TAUCETI_LEANBOOST_REMOTE_SSH",
     "TAUCETI_LEANBOOST_REMOTE_BACKEND",
     "TAUCETI_LEANBOOST_REMOTE_DIR",
     "TAUCETI_LEANBOOST_REMOTE_TOKEN",
+    "TAUCETI_LEANBOOST_REMOTE_ARTIFACTS",
 )
 
 
@@ -66,12 +69,13 @@ def remote_env(env=os.environ) -> dict[str, str]:
     """Remote leanboost engine settings for the session daemon only (never passed to the agent).
 
     Configured by `TAUCETI_LEANBOOST_REMOTE` (or `LEANBOOST_REMOTE`), with optional `*_SSH`,
-    `*_BACKEND`, `*_DIR`, and `*_TOKEN` overrides. Empty when remote execution is not enabled."""
+    `*_BACKEND`, `*_DIR`, `*_TOKEN` and `*_ARTIFACTS` (the public TauCeti cache, from which the server then
+    downloads built modules instead of getting them from here) overrides. Empty when remote execution is not enabled."""
     target = (env.get("TAUCETI_LEANBOOST_REMOTE") or env.get("LEANBOOST_REMOTE") or "").strip()
     if not target:
         return {}
     out = {"LEANBOOST_ENGINE": "remote", "LEANBOOST_REMOTE": target}
-    for suffix in ("SSH", "BACKEND", "DIR", "TOKEN"):
+    for suffix in ("SSH", "BACKEND", "DIR", "TOKEN", "ARTIFACTS"):
         val = (env.get(f"TAUCETI_LEANBOOST_REMOTE_{suffix}") or env.get(f"LEANBOOST_REMOTE_{suffix}") or "").strip()
         if val:
             out[f"LEANBOOST_REMOTE_{suffix}"] = val
@@ -279,6 +283,37 @@ def index_lemmas(prefix: list[str], cwd: Path, env: dict, logdir: Path, log=prin
     )
 
 
+def remote_ready(remote: dict[str, str], cwd: Path, env: dict, logdir: Path, log=print) -> bool:
+    """Whether the remote can serve this checkout; if not, the round runs Lean here.
+
+    `remote setup` starts the server and installs the checkout's toolchain and dependencies. That takes seconds
+    when they are there, and minutes after a Mathlib bump, which an agent would otherwise see as failing checks."""
+    out = logdir / "leanboost-remote.log"
+    started = time.monotonic()
+    cmd = [sys.executable, "-m", "leanboost.session", "remote", "setup", "--root", str(cwd), "--no-native", "--no-warm"]
+    try:
+        with out.open("wb") as output:
+            code = subprocess.run(
+                cmd,
+                cwd=cwd,
+                env={**env, **remote},
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                timeout=REMOTE_SETUP_SECONDS,
+            ).returncode
+        reason = f"exit {code}"
+    except subprocess.TimeoutExpired:
+        code, reason = 1, f"no answer in {REMOTE_SETUP_SECONDS} s"
+    except OSError as exc:
+        code, reason = 1, str(exc)
+    if code:
+        log(f"leanmr: remote {remote['LEANBOOST_REMOTE']} is not usable ({reason}, see {out}); running Lean here")
+        return False
+    log(f"leanmr: remote {remote['LEANBOOST_REMOTE']} ready in {time.monotonic() - started:.0f}s")
+    return True
+
+
 @contextlib.contextmanager
 def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
     """Own the round's session for the agent's lifetime; yields ``agent_prefix()``, the
@@ -304,6 +339,8 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         return
     sessions = _fresh_session_dir(Path(env["TAUCETI_VERIFY_STATE"]))
     daemon_log = logdir / "leanmr-session.log"
+    if remote and not remote_ready(remote, cwd, {**env, **leanboost}, logdir, log):
+        remote = {}
     preload = None if remote else native(env, log, start_background=False)
     serve = [
         sys.executable,

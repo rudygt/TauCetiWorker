@@ -1,8 +1,31 @@
 ### Local verification
 
-Iterate with the round's warm Lean session: after each edit, run
-`__LEANMR_CHECK__ <File.lean>` for each file you edited (for example
-`__LEANMR_CHECK__ TauCeti/Topology/CompactOpen.lean`). It re-checks the file against its already
+The round keeps a warm Lean session that answers questions about one proof step in about a tenth of a
+second. Ask it what a step has to prove before you write the step:
+
+1. **Sketch.** Write the statement and the main steps, with `sorry` for each proof still missing, and run
+   `__LEANMR_CHECK__ <File.lean>` once. To repair a proof, start from the line of its first error instead (for
+   `unsolved goals`, put `sorry` where the missing step belongs).
+2. **Read the goal.** `__LEANMR_GOALS__ <File.lean> <LINE>` prints the hypotheses and goals before and after
+   the tactic on that line, a `sorry` or a failing tactic included.
+3. **Try candidates on it** without editing the file: `__LEANMR_TRY__ <File.lean> <LINE> '<tactic>' '<tactic>'`
+   (for example `__LEANMR_TRY__ TauCeti/Topology/CompactOpen.lean 42 'simp [hx]' 'exact?'`) runs each in place of
+   the tactic there, side by side from the same goals. It stops at the first that closes them; if none does, it
+   prints the goals each one leaves or its error. When you expect a library lemma, include `exact?`, `apply?` or
+   `rw?`: they search from the goal itself, take some seconds, and print the proof or the partial steps they found.
+4. **Edit** the file with what worked, go to the next gap, and run `__LEANMR_CHECK__` when the proof is complete.
+
+Do not guess at a step by editing the file and checking it again and again: goals and try show why it fails.
+
+- `<LINE>` means the first tactic on the line. In `have h : P := by simp` that is the whole `have`; to work on
+  the proof after `by`, give its column, counted from 0: `__LEANMR_GOALS__ <File.lean> <LINE> <COL>` and
+  `__LEANMR_TRY__ <File.lean> <LINE> '<tactic>' --col <COL>`. Goals prints the `line:col` it used.
+- Write tactics of several lines to a file as they would stand in the proof, with a line of just `---` between two
+  of them, and pass `--tactics <file>` instead of quoting them.
+- Goals and try read the file as it is on disk.
+
+`__LEANMR_CHECK__` takes each file you edited (for example `__LEANMR_CHECK__ TauCeti/Topology/CompactOpen.lean`).
+It re-checks the file against its already
 built imports and prints `file:line:col: severity: message` lines. It elaborates again only from
 your first edited declaration, and only the edited proof when you keep its statement, so an edit
 at the end of a file checks in well under a second and an edit inside one proof costs about as
@@ -14,21 +37,6 @@ Mathlib and Tau Ceti theorem names (`did you mean ...`).
 Without a live session it falls back to `lake build` on the same modules. When you change a
 statement, name or instance other modules use, run `lake build` on that module first, then check
 the modules that import it (`grep -rlE "import (all )?TauCeti.Topology.CompactOpen" TauCeti`).
-
-To work on one proof step, ask the session instead of editing and re-checking:
-`__LEANMR_GOALS__ <File.lean> <LINE>` prints the goals before and after the tactic on that line,
-and `__LEANMR_TRY__ <File.lean> <LINE> '<tactic>'` runs a tactic in place of that one, from the
-same goals, without changing the file (for example
-`__LEANMR_TRY__ TauCeti/Topology/CompactOpen.lean 42 'simp [hx]; ring'`). It prints whether the
-tactic closes those goals, the goals it leaves, or its errors at file positions. For a tactic of
-several steps, or several candidates, write them to a file as they would stand in the proof, one
-after another with a line of just `---` between two of them, and pass
-`__LEANMR_TRY__ <File.lean> <LINE> --tactics <file>` instead of quoting them on the command line. The
-candidates run side by side from the same goals, it stops at the first that closes them, and it
-prints one line per candidate, then the goals each one leaves if none closes them. Put `sorry` where
-a step is missing, run `__LEANMR_CHECK__` once, then use goals and try on that line. Both read the
-file as it is on disk; in the declaration you last edited and checked they answer in about a tenth
-of a second. Edit the file with the tactic that works, then run `__LEANMR_CHECK__` again.
 
 Before you write a declaration, and again when you review your diff for Mathlib and Tau Ceti
 duplicates, ask the lemma store whether the statement already exists:

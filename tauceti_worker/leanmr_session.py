@@ -16,6 +16,7 @@ import json
 import math
 import os
 import pwd
+import shlex
 import shutil
 import signal
 import socket
@@ -314,6 +315,28 @@ def remote_ready(remote: dict[str, str], cwd: Path, env: dict, logdir: Path, log
     return True
 
 
+def _remote_lake(sessions: Path, env: dict, leanboost: dict[str, str]) -> Path | None:
+    """A directory with a `lake` that has the round's remote server compile `lake build <modules>` (`leanboost.lake`)
+    and passes everything else to the real one. For the agent's PATH only: the daemon needs the real `lake`."""
+    lake = shutil.which("lake", path=env.get("PATH"))
+    if lake is None:
+        return None
+    command = [sys.executable, "-m", "leanboost.lake", "--session-dir", str(sessions), "--lake", lake, "--"]
+    source = [f"{key}={value}" for key, value in leanboost.items()]
+    directory = sessions / "bin"
+    directory.mkdir()
+    script = directory / "lake"
+    script.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = build ] && [ "$LEANBOOST_LAKE" != local ]; then\n'
+        f'  exec {shlex.join(["env", *source, *command])} "$@"\n'
+        "fi\n"
+        f'exec {shlex.quote(lake)} "$@"\n'
+    )
+    script.chmod(0o755)
+    return directory
+
+
 @contextlib.contextmanager
 def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
     """Own the round's session for the agent's lifetime; yields ``agent_prefix()``, the
@@ -375,9 +398,13 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
             start_new_session=True,
         )
 
+    path = env.get("PATH")
+
     def leave():
         for key in (SESSION, ROOT, NO_START):
             env.pop(key, None)
+        if path is not None:
+            env["PATH"] = path
         _stop(proc, sessions)
 
     try:
@@ -416,6 +443,8 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         index_lemmas(joined, cwd, {**env, **leanboost}, logdir, log)
         if not remote and preload is None:
             _start_native_background(env, log)
+        if remote and (lake := _remote_lake(sessions, env, leanboost)):
+            env["PATH"] = f"{lake}{os.pathsep}{path}"
         yield agent_prefix
     finally:
         leave()

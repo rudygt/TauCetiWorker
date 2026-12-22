@@ -50,7 +50,7 @@ MAX_TARGETS = 10_000
 HEADER_PREFIX = 16_384
 GRAPH_CACHE_ENTRIES = 4
 # Most builds end well before this; one that does not has many modules to compile, or a heavy one.
-REMOTE_AFTER_SECONDS = 45.0
+REMOTE_AFTER_SECONDS = 0.0
 REMOTE_BUILD_SECONDS = 7200.0
 
 
@@ -592,10 +592,14 @@ def _inert_cutoff(ctx: Context, affected: list[str]) -> bool:
         return False
 
 
-def _remote_after(env: dict) -> float:
-    """Seconds a build may run here before the round's remote server takes it over; 0 turns that off."""
+def _remote_after(env: dict) -> float | None:
+    """Seconds a build may run here before the round's remote server takes it over: 0, the default, sends it there at
+    once; None (`off`) keeps every build here."""
+    value = (env.get("LEANMR_VERIFY_REMOTE_AFTER") or "").strip().lower()
+    if value in ("off", "no", "false", "never"):
+        return None
     try:
-        return max(0.0, float(env.get("LEANMR_VERIFY_REMOTE_AFTER", "") or REMOTE_AFTER_SECONDS))
+        return max(0.0, float(value or REMOTE_AFTER_SECONDS))
     except ValueError:
         return REMOTE_AFTER_SECONDS
 
@@ -638,7 +642,7 @@ def _build_on_remote(ctx: Context, targets: list[str], session: Path) -> None:
     compiled here so far, and nothing is compiled here until it is done."""
     from leanboost.session import session_rpc
 
-    print(f"leanmr-verify: long build; the remote server takes over ({len(targets)} module(s))", flush=True)
+    print(f"leanmr-verify: the remote server builds {len(targets)} module(s)", flush=True)
     began = time.monotonic()
     request = {"op": "build", "targets": targets, "base": ctx.merge_base, "timeout": REMOTE_BUILD_SECONDS}
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
@@ -668,13 +672,16 @@ def _build_on_remote(ctx: Context, targets: list[str], session: Path) -> None:
 def lake_build(ctx: Context, targets: list[str], env: dict) -> None:
     """`lake build --iofail` of these targets, or of the default ones when there are none.
 
-    A build that takes long moves to the round's remote server, when there is one. The remote only fills
-    the Lake cache: the build here that follows gives the verdict and the messages, and compiles whatever the
-    remote did not deliver."""
+    With a remote server in the round, it compiles them (`LEANMR_VERIFY_REMOTE_AFTER` lets a build run here for some
+    seconds first, or `off` keeps it here). The remote only fills the Lake cache: the build here that follows gives the
+    verdict and the messages, and compiles whatever the remote did not deliver."""
     command = ["lake", "build", "--iofail", *targets]
+    env = {**env, "LEANBOOST_LAKE": "local"}  # the round's own `lake` would ask the remote server again
     after = _remote_after(env)
-    session = _remote_session(env) if targets and after else None
-    if session is not None:
+    session = _remote_session(env) if targets and after is not None else None
+    if session is not None and not after:
+        _build_on_remote(ctx, targets, session)
+    elif session is not None:
         proc = subprocess.Popen(command, env=env)
         try:
             code = proc.wait(timeout=after)

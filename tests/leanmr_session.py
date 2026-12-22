@@ -298,6 +298,35 @@ class LeanMRSessionMount(unittest.TestCase):
         self.assertNotIn(leanmr_session.NO_START, self.env)
         self.assertTrue(any("remote=worker@example.invalid" in line for line in self.logs))
 
+    def test_the_agents_lake_build_goes_through_leanboost_with_a_remote(self):
+        real = self.root / "real"
+        real.mkdir()
+        (real / "lake").write_text('#!/bin/sh\necho "real $*"\n')
+        (real / "lake").chmod(0o755)
+        (self.root / "src/leanboost/lake.py").write_text("import sys; print('leanboost', *sys.argv[1:])")
+        path = self.env["PATH"] = f"{real}{os.pathsep}{self.env['PATH']}"
+        script = "lake build 'T.A B'; LEANBOOST_LAKE=local lake build T.A; lake env printenv; lake"
+        with patch.object(leanmr_session, "native", return_value=None):
+            with patch.object(leanmr_session, "_start_native_background"), self.session() as agent_prefix:
+                self.assertEqual(self.env["PATH"], path)  # no remote server: the real lake
+            self.env["TAUCETI_LEANBOOST_REMOTE"] = "worker@example.invalid"
+            with self.session() as agent_prefix:
+                daemon_path = Path(f"/proc/{int((self.root / 'pid').read_text())}/environ").read_bytes().split(b"\0")
+                self.assertIn(f"PATH={path}".encode(), daemon_path)
+                run = self.agent(agent_prefix(), script)
+                sessions = self.env[leanmr_session.SESSION]
+        self.assertEqual(
+            run.stdout.splitlines(),
+            [
+                f"leanboost --session-dir {sessions} --lake {real}/lake -- build T.A B",
+                "real build T.A",
+                "real env printenv",
+                "real ",
+            ],
+            run.stderr,
+        )
+        self.assertEqual(self.env["PATH"], path)
+
     def test_a_round_runs_lean_here_when_the_remote_is_not_usable(self):
         self.env.update({"TAUCETI_LEANBOOST_REMOTE": "worker@example.invalid", "STUB_REMOTE_EXIT": "1"})
         with patch.object(leanmr_session, "native", return_value=None) as native:

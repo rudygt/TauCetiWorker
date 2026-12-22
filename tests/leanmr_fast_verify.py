@@ -668,6 +668,7 @@ class TestRemoteBuild(unittest.TestCase):
     """lake_build: a long build moves to the round's remote server; the verdict stays with the build here."""
 
     LAKE = """#!/bin/sh
+[ "$LEANBOOST_LAKE" = local ] || exit 99
 n=$(cat {tmp}/runs 2>/dev/null || echo 0); echo $((n + 1)) > {tmp}/runs
 if [ $n = 0 ] && [ -n "$SLOW" ]; then sleep 300 & echo $! > {tmp}/child; wait; fi
 exit ${{CODE:-0}}
@@ -723,6 +724,14 @@ exit ${{CODE:-0}}
         self.assertEqual(self.build(CODE="3")[0], 3)
         self.assertEqual((self.runs(), self.asked), (1, []))
 
+    def test_a_build_goes_to_the_remote_first(self) -> None:
+        for after in ("", "0"):
+            (self.tmp / "runs").unlink(missing_ok=True)
+            self.asked.clear()
+            code, out = self.build(LEANMR_VERIFY_REMOTE_AFTER=after, CODE="1")
+            self.assertEqual((code, self.runs(), len(self.asked)), (1, 1, 1))  # only the build that decides runs here
+            self.assertIn("the remote server builds 1 module(s)", out)
+
     def test_a_long_build_moves_and_the_build_here_decides(self) -> None:
         code, out = self.build(SLOW="1", CODE="1")
         self.assertEqual(code, 1)  # the remote reported success
@@ -745,7 +754,7 @@ exit ${{CODE:-0}}
             self.assertIn("building here", out)
 
     def test_only_a_remote_session_takes_builds(self) -> None:
-        for env in ({"engine": "local"}, {"LEANMR_VERIFY_REMOTE_AFTER": "0"}, {"targets": ()}):
+        for env in ({"engine": "local"}, {"LEANMR_VERIFY_REMOTE_AFTER": "off"}, {"targets": ()}):
             (self.tmp / "runs").unlink(missing_ok=True)
             with patch.object(fast_verify.subprocess, "Popen", side_effect=AssertionError("not timed")):
                 with patch.object(fast_verify.subprocess, "run") as run:

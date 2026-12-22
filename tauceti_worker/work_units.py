@@ -4,6 +4,7 @@ its work unit (review/fix/fix-ci/rebase/bump/roadmap) on the host or in a bubble
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import hashlib
 import json
@@ -445,6 +446,33 @@ class RoundOpts:
 def _effective_authoring_profile(opts) -> AuthoringProfile:
     """Profile accessor tolerant of lightweight test/extension option objects."""
     return getattr(opts, "authoring_profile", None) or resolve_authoring_profile(opts.work_model)
+
+
+def _fix_round_opts(stage: str, opts):
+    """`opts` for this stage: a `fix` or `fix-ci` round takes $TAUCETI_FIX_<PROVIDER>_MODEL and _EFFORT over
+    the authoring profile, --author-model included, so that one loop can repair PRs with another model
+    than it authors with. Any other stage, and a round with neither set, gets `opts` itself. The change is
+    made on a copy: the same options go on to later candidates of other stages."""
+    if stage not in {"fix", "fix-ci"}:
+        return opts
+    base = _effective_authoring_profile(opts)
+    names = [f"TAUCETI_FIX_{base.provider.upper()}_{part}" for part in ("MODEL", "EFFORT")]
+    model, effort = ((os.environ.get(name) or "").strip() or None for name in names)
+    if not model and not effort:
+        return opts
+    profile = resolve_authoring_profile(
+        base.provider,
+        cli_model=model or base.model,
+        cli_effort=effort or base.effort,
+        resolved_fallback_model=None if model else base.fallback_model,
+    )
+    staged = copy.copy(opts)
+    staged.authoring_profile = replace(
+        profile,
+        model_source=f"${names[0]}" if model else base.model_source,
+        effort_source=f"${names[1]}" if effort else base.effort_source,
+    )
+    return staged
 
 
 @dataclass
@@ -1994,6 +2022,7 @@ def dispatch(stage: str, w: Worker, sv: Survey, c: Candidate, opts: RoundOpts) -
         return _close_spent_pr(w, sv, c, stage="rebase", explicit=explicit)
     if stage == "review" and c.close_at_review_cap:
         return _close_review_capped_pr(w, sv, c, explicit=explicit)
+    opts = _fix_round_opts(stage, opts)
     profile = _effective_authoring_profile(opts) if stage != "review" else None
     kiro_probe_profile = profile
     if stage == "review" and opts.work_model == "kiro":

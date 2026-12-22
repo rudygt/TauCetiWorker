@@ -327,6 +327,25 @@ class LeanMRSessionMount(unittest.TestCase):
         )
         self.assertEqual(self.env["PATH"], path)
 
+    def test_the_agents_lake_does_not_loop_with_the_workers_own_wrapper(self):
+        real = self.root / "real"
+        real.mkdir()
+        (real / "lake").write_text('#!/bin/sh\necho "real $*"\n')
+        (real / "lake").chmod(0o755)
+        (self.root / "src/leanboost/lake.py").write_text(
+            "import os, sys; a = sys.argv; i = a.index('--lake') + 1; os.execv(a[i], [a[i], *a[i + 2:]])"
+        )
+        wrapper = Path(__file__).resolve().parents[1] / "scripts"
+        self.assertTrue((wrapper / "lake").is_file())
+        self.env["PATH"] = os.pathsep.join([str(wrapper), str(real), self.env["PATH"]])
+        for key in ("TAUCETI_SHARED_MATHLIB_VIEW", "TAUCETI_PR_CACHE_INSTALLED"):
+            self.env.pop(key, None)
+        self.env["TAUCETI_LEANBOOST_REMOTE"] = "worker@example.invalid"
+        with self.session() as agent_prefix:
+            self.assertTrue(self.env["PATH"].startswith(self.env[leanmr_session.SESSION]))
+            run = self.agent(agent_prefix(), "lake build T.A; LEANBOOST_LAKE=local lake build T.A; lake --version")
+        self.assertEqual(run.stdout.splitlines(), ["real build T.A", "real build T.A", "real --version"], run.stderr)
+
     def test_a_round_runs_lean_here_when_the_remote_is_not_usable(self):
         self.env.update({"TAUCETI_LEANBOOST_REMOTE": "worker@example.invalid", "STUB_REMOTE_EXIT": "1"})
         with patch.object(leanmr_session, "native", return_value=None) as native:

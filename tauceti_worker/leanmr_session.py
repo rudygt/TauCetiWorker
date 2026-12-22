@@ -317,7 +317,9 @@ def remote_ready(remote: dict[str, str], cwd: Path, env: dict, logdir: Path, log
 
 def _remote_lake(sessions: Path, env: dict, leanboost: dict[str, str]) -> Path | None:
     """A directory with a `lake` that has the round's remote server compile `lake build <modules>` (`leanboost.lake`)
-    and passes everything else to the real one. For the agent's PATH only: the daemon needs the real `lake`."""
+    and passes everything else to the real one. For the agent's PATH only: the daemon needs the real `lake`.
+
+    It takes its own directory off the PATH first: the worker's `lake` wrapper runs the next `lake` it finds there."""
     lake = shutil.which("lake", path=env.get("PATH"))
     if lake is None:
         return None
@@ -328,6 +330,9 @@ def _remote_lake(sessions: Path, env: dict, leanboost: dict[str, str]) -> Path |
     script = directory / "lake"
     script.write_text(
         "#!/bin/sh\n"
+        "set -f; IFS=:; rest=\n"
+        f'for dir in $PATH; do [ "$dir" = {shlex.quote(str(directory))} ] || rest=$rest${{rest:+:}}$dir; done\n'
+        "unset IFS; set +f; PATH=$rest; export PATH\n"
         'if [ "$1" = build ] && [ "$LEANBOOST_LAKE" != local ]; then\n'
         f'  exec {shlex.join(["env", *source, *command])} "$@"\n'
         "fi\n"

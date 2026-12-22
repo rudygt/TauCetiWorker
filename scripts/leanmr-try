@@ -10,7 +10,7 @@ FILE as it is on disk. Prints whether it closes those goals (a proof that closes
 also passes the kernel), the goals it leaves, or its errors as `file:line:col: severity: message`.
 Given several tactics, runs them side by side from the same goals (up to 4 at once) and stops at
 the first that closes them; prints one line per tactic and, when none closes them, the goals each
-tactic that ran without errors leaves.
+tactic that ran without errors leaves. Also prints what `exact?`, `apply?` and `rw?` suggest.
 --tactics reads the tactics from a file, written as they would stand in the proof (several lines
 each, no shell quoting), one after another with a line of just `---` between two of them.
 Exit 0 when a tactic ran without errors, 1 when every one failed, 2 on a usage or session error.
@@ -25,6 +25,7 @@ from pathlib import Path
 LEANBOOST_SRC = os.environ.get("LEANBOOST_SRC")  # a leanboost source tree to run instead of the installed release
 TIMEOUT = float(os.environ.get("LEANMR_TRY_TIMEOUT", "60"))  # per tactic
 PARALLEL = 4
+SUGGESTIONS = 8  # of one `exact?`, `apply?` or `rw?`; Lean lists the closest ones first
 
 
 def leanboost_there() -> bool:
@@ -112,6 +113,27 @@ def report_one(res: dict, rel: str) -> int:
     return 1
 
 
+def suggestions(item: dict) -> list[str]:
+    """What a search tactic (`exact?`, `apply?`, `rw?`) proposes, without its `Try this:` line."""
+    out = []
+    for d in item.get("diagnostics") or []:
+        head, _, rest = d["message"].strip().partition("\n")
+        if head.startswith("Try this:"):
+            out.append(textwrap.dedent(rest).strip() or head.removeprefix("Try this:").strip())
+    return [s.removeprefix("[apply] ") for s in out if s]
+
+
+def print_suggestions(item: dict) -> None:
+    found = suggestions(item)
+    if not found:
+        return
+    print(f"--- [{item.get('index', 0) + 1}] {label(item.get('tactic', ''))} suggests:")
+    for s in found[:SUGGESTIONS]:
+        print(textwrap.indent(s, "  "))
+    if len(found) > SUGGESTIONS:
+        print(f"  ({len(found) - SUGGESTIONS} more)")
+
+
 def outcome(item: dict, rel: str) -> str:
     """One tactic's result in a few words."""
     status = item.get("status", "error")
@@ -127,6 +149,8 @@ def outcome(item: dict, rel: str) -> str:
     if errors:
         d = errors[0]
         return f"{rel}:{d['line']}:{d['col']}: {first_line(d['message'])}"
+    if suggestions(item):
+        return "no complete proof; suggestions below"
     why = item.get("error") or (f"proof check: {item['proof_status']}" if item.get("proof_status") else "")
     return f"failed{': ' + first_line(why) if why else ''}"
 
@@ -143,15 +167,21 @@ def report_many(res: dict, rel: str) -> int:
             f"[{item.get('index', 0) + 1}] {item.get('status', 'error'):<9} {label(item.get('tactic', ''))}  -- {outcome(item, rel)}"
         )
     for item in results if res.get("status") != "proved" else []:
+        print_suggestions(item)
         if item.get("status") != "ok":
             continue
         n = item.get("index", 0) + 1
         for d in item.get("diagnostics") or []:
+            if d.get("severity") == "information" and suggestions(item):
+                continue  # printed above; the rest are lemmas whose own tactic failed
             print(f"[{n}] {rel}:{d['line']}:{d['col']}: {d['severity']}: {first_line(d['message'])}")
         print(f"--- [{n}] {label(item.get('tactic', ''))} leaves:")
         print_goals(item.get("goals_after") or [], "  ")
     if res.get("status") == "proved":
         n = (res.get("proved_index") or 0) + 1
+        for item in results:
+            if item.get("index", 0) + 1 == n:
+                print_suggestions(item)  # what `exact?` found is the answer, not that it found something
         print(
             f"leanmr-try: [{n}] `{label(res.get('proved_tactic') or '')}` closes the goals at {rel}:{res.get('line')}"
         )

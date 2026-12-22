@@ -53,6 +53,18 @@ def answer(req: dict) -> dict:
             item = {"status": "timeout", "ok": False, "error": "Tactic timed out after 60000 ms"}
         elif tac == "rfl":
             item = {"status": "proved", "ok": True, "goals_after": [], "proof_status": "Completed"}
+        elif tac == "exact?":
+            found = {"line": req["line"], "col": 2, "severity": "information"}
+            found["message"] = "Try this:\n  [apply] exact Nat.add_comm a b"
+            item = {"status": "proved", "ok": True, "goals_after": [], "diagnostics": [found]}
+        elif tac == "apply?":
+            at = {"line": req["line"], "col": 2, "severity": "information"}
+            tries = [
+                f"Try this:\n  [apply] refine lemma{k} ?_\n  -- Remaining subgoals:\n  -- ⊢ p{k}" for k in range(10)
+            ]
+            tries.append("found a partial proof, but the corresponding tactic failed:\n  refine broken ?_")
+            item = {"status": "error", "ok": False, "proof_status": "proof contains sorry"}
+            item["diagnostics"] = [{**at, "message": m} for m in tries]
         else:
             item = {"status": "cancelled", "ok": False}
         results.append({"index": i, "tactic": tac, **item})
@@ -150,6 +162,20 @@ class TestLeanmrTryWrapper(unittest.TestCase):
         self.assertEqual(lines[3], "[4] cancelled simp  -- not run: another tactic closed the goals")
         # A tactic closed the goals: the others' goals are left out.
         self.assertEqual(lines[4:], ["leanmr-try: [3] `rfl` closes the goals at T.lean:2"])
+
+    def test_the_proof_a_search_found_is_printed(self) -> None:
+        r = self.run_try("T.lean", "3", "exact foo", "exact?")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--- [2] exact? suggests:\n  exact Nat.add_comm a b\n", r.stdout)
+
+    def test_partial_suggestions_are_printed_whole_and_capped(self) -> None:
+        r = self.run_try("T.lean", "3", "exact foo", "apply?")
+        self.assertIn("no complete proof; suggestions below", r.stdout)
+        self.assertIn("  refine lemma0 ?_\n  -- Remaining subgoals:\n  -- ⊢ p0\n", r.stdout)
+        self.assertIn("refine lemma7 ?_", r.stdout)
+        self.assertNotIn("refine lemma8 ?_", r.stdout)
+        self.assertIn("(2 more)", r.stdout)
+        self.assertNotIn("broken", r.stdout)
 
     def test_tactics_from_a_file(self) -> None:
         (self.tmp / "try.txt").write_text(

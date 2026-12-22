@@ -124,6 +124,19 @@ class TestLeanmrTryWrapper(unittest.TestCase):
         self.addCleanup(self.daemon.close)
         (self.tmp / "T.lean").write_text("theorem t (a b : Nat) (h : a = b) : b = a := by\n  sorry\n")
 
+    def test_a_theorem_in_place_of_a_line(self) -> None:
+        out = self.run_try("T.lean", "Foo.t", "rfl", "--sorry", "2")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual((self.daemon.requests[-1]["line"], self.daemon.requests[-1]["sorry"]), ("Foo.t", 2))
+        self.assertIsNone(self.daemon.requests[-1]["col"])
+        self.run_try("T.lean", "t", "constructor", "rfl")
+        self.assertEqual((self.daemon.requests[-1]["op"], self.daemon.requests[-1]["line"]), ("try_many", "t"))
+
+    def test_two_line_numbers_are_a_usage_error(self) -> None:
+        """What `$(grep -n sorry ...)` gives for a file with two of them: the second is no tactic."""
+        self.assertEqual(self.run_try("T.lean", "2", "5", "rfl").returncode, 2)
+        self.assertEqual(self.daemon.requests, [])
+
     def run_try(self, *args: str) -> subprocess.CompletedProcess:
         env = {**os.environ, "LEANMR_SESSION_DIR": str(self.tmp / "sessions")}
         return subprocess.run(
@@ -217,7 +230,7 @@ class TestLeanmrTryWrapper(unittest.TestCase):
         self.assertIn("leanmr-try: no tactic ran without errors", r.stderr)
 
     def test_usage_errors(self) -> None:
-        for args in (("T.lean", "x", "rfl"), ("T.lean", "2"), ("T.lean", "2", "rfl", "--col"), ("T.lean", "2", " ")):
+        for args in (("T.lean", " ", "rfl"), ("T.lean", "2"), ("T.lean", "2", "rfl", "--col"), ("T.lean", "2", " ")):
             with self.subTest(args=args):
                 self.assertEqual(self.run_try(*args).returncode, 2)
         self.assertEqual(self.daemon.requests, [])

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Show the proof goals at a tactic line, from the round's warm session.
 
-usage: leanmr-goals FILE.lean LINE [COL]
+usage: leanmr-goals FILE.lean THEOREM [N]
+       leanmr-goals FILE.lean LINE [COL]
 
-Prints the goals before the tactic at LINE (the first one on the line, or the one at COL) of FILE
-as it is on disk, and the goals after it. Exit 0 with goals, 1 when there are none to show (LINE
-holds no tactic, or the request failed), 2 on a usage or session error.
+Prints the goals before a tactic of FILE as it is on disk, and the goals after it. THEOREM is the name of
+the declaration, with or without its namespaces: its first `sorry` (or its N-th), else its first error, else
+its first tactic. LINE is the first tactic on that line, or the one at COL. Exit 0 with goals, 1 when there
+are none to show (no tactic there, or the request failed), 2 on a usage or session error.
 """
 
 import importlib.util
@@ -36,6 +38,10 @@ def main(argv: list[str]) -> int:
     if len(argv) not in (2, 3) or any(a in ("-h", "--help") for a in argv):
         print(__doc__.strip())
         return 0 if any(a in ("-h", "--help") for a in argv) else 2
+    by_name = not argv[1].isdigit()
+    if len(argv) == 3 and not argv[2].isdigit():
+        print(f"leanmr-goals: not a number: {argv[2]} (one place per call)", file=sys.stderr)
+        return 2
     file = Path(argv[0]).resolve()
     if not file.is_file():
         print(f"leanmr-goals: no such file: {argv[0]}", file=sys.stderr)
@@ -46,10 +52,12 @@ def main(argv: list[str]) -> int:
         return 2
     if LEANBOOST_SRC:
         sys.path.insert(0, LEANBOOST_SRC)
+    from leanboost.places import describe
     from leanboost.session import session_rpc
 
-    req = {"op": "goals", "file_path": str(file), "line": int(argv[1]),
-           "col": int(argv[2]) if len(argv) == 3 else None, "timeout": TIMEOUT}
+    req = {"op": "goals", "file_path": str(file), "line": argv[1] if by_name else int(argv[1]), "timeout": TIMEOUT}
+    if len(argv) == 3:
+        req["sorry" if by_name else "col"] = int(argv[2])
     try:
         res = session_rpc(Path(sessions), req, TIMEOUT + 60)
     except (OSError, ValueError) as exc:
@@ -61,6 +69,8 @@ def main(argv: list[str]) -> int:
         return 1
     tactic = (res.get("tactic") or "").splitlines()[0] if res.get("tactic") else "?"
     print(f"{rel}:{res.get('line')}:{res.get('col')}: {tactic}")
+    if where := describe(res):
+        print(f"in {where}")
     show("goals before", res.get("goals_before") or [])
     if not res.get("is_sorry"):
         show("goals after", res.get("goals_after") or [])

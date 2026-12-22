@@ -17,22 +17,26 @@ Every command you run starts a new shell, so load the names in each one that use
 Ask the session what a proof step has to prove before you write the step:
 
 1. **Sketch.** Write the statement and the main steps, with `sorry` for each proof still missing, and run
-   `leanmr-check <File.lean>` once. To repair a proof, start from the line of its first error instead (for
+   `leanmr-check <File.lean>` once. To repair a proof, go on with its first error instead (for
    `unsolved goals`, put `sorry` where the missing step belongs).
-2. **Read the goal.** `leanmr-goals <File.lean> <LINE>` prints the hypotheses and goals before and after
-   the tactic on that line, a `sorry` or a failing tactic included.
-3. **Try candidates on it** without editing the file: `leanmr-try <File.lean> <LINE> '<tactic>' '<tactic>'`
-   (for example `leanmr-try TauCeti/Topology/CompactOpen.lean 42 'simp [hx]' 'exact?'`) runs each in place of
-   the tactic there, side by side from the same goals. It stops at the first that closes them; if none does, it
+2. **Read the goal.** `leanmr-goals <File.lean> <theorem>` prints the hypotheses and goals at the first `sorry`
+   of that theorem's proof, or at its first error when it has none.
+3. **Try candidates on it** without editing the file: `leanmr-try <File.lean> <theorem> '<tactic>' '<tactic>'`
+   (for example `leanmr-try TauCeti/Topology/CompactOpen.lean isOpen_foo 'simp [hx]' 'exact?'`) runs each in place
+   of the tactic there, side by side from the same goals. It stops at the first that closes them; if none does, it
    prints the goals each one leaves or its error. When you expect a library lemma, include `exact?`, `apply?` or
    `rw?`: they search from the goal itself, take some seconds, and print the proof or the partial steps they found.
 4. **Edit** the file with what worked, go to the next gap, and run `leanmr-check` when the proof is complete.
 
 Do not guess at a step by editing the file and checking it again and again: goals and try show why it fails.
 
-- `<LINE>` means the first tactic on the line. In `have h : P := by simp` that is the whole `have`; to work on
-  the proof after `by`, give its column, counted from 0: `leanmr-goals <File.lean> <LINE> <COL>` and
-  `leanmr-try <File.lean> <LINE> '<tactic>' --col <COL>`. Goals prints the `line:col` it used.
+- `<theorem>` is the name of any declaration, with or without its namespaces. It stays right when edits move the
+  lines, so do not look lines up. Goals and try print the place they used and the proof's other `sorry`s; for the
+  second one, `leanmr-goals <File.lean> <theorem> 2` and `leanmr-try <File.lean> <theorem> '<tactic>' --sorry 2`.
+- For any other step give its line, `leanmr-goals <File.lean> <LINE>`: the first tactic on that line. In
+  `have h : P := by simp` that is the whole `have`; to work on the proof after `by`, give its column, counted
+  from 0: `leanmr-goals <File.lean> <LINE> <COL>` and `leanmr-try <File.lean> <LINE> '<tactic>' --col <COL>`.
+  Goals prints the `line:col` it used.
 - Write tactics of several lines to a file as they would stand in the proof, with a line of just `---` between two
   of them, and pass `--tactics <file>` instead of quoting them.
 - Goals and try read the file as it is on disk.

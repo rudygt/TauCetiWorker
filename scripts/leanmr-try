@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Try tactics in place of the one at a line, without editing the file, in the round's session.
+"""Try tactics at a place in a proof, without editing the file, in the round's session.
 
-usage: leanmr-try FILE.lean LINE --tactics TACTICS.txt [--col COL]
+usage: leanmr-try FILE.lean THEOREM 'TACTIC' ['TACTIC' ...] [--sorry N]
+       leanmr-try FILE.lean THEOREM --tactics TACTICS.txt [--sorry N]
        leanmr-try FILE.lean LINE 'TACTIC' ['TACTIC' ...] [--col COL]
+       leanmr-try FILE.lean LINE --tactics TACTICS.txt [--col COL]
        leanmr-try FILE.lean LINE 'TACTIC' COL
 
-Runs TACTIC on the goals before the tactic at LINE (the first one on the line, or the one at COL) of
-FILE as it is on disk. Prints whether it closes those goals (a proof that closes the whole theorem
+Runs TACTIC in place of the one there, from the same goals, on FILE as it is on disk. THEOREM is the name of
+the declaration, with or without its namespaces: its first `sorry` (or its N-th), else its first error, else
+its first tactic. LINE is the first tactic on that line, or the one at COL. Prints whether it closes those goals (a proof that closes the whole theorem
 also passes the kernel), the goals it leaves, or its errors as `file:line:col: severity: message`.
 Given several tactics, runs them side by side from the same goals (up to 4 at once) and stops at
 the first that closes them; prints one line per tactic and, when none closes them, the goals each
@@ -49,9 +52,10 @@ def read_tactics(path: str) -> list[str]:
     return [tac for b in blocks if (tac := textwrap.dedent("\n".join(b)).strip("\n").rstrip())]
 
 
-def parse(argv: list[str]) -> tuple[str, int, list[str], int | None] | None:
-    """FILE, LINE, the tactics and the column, or None on a usage error (OSError: unreadable --tactics)."""
-    args, col, from_file = list(argv), None, []
+def parse(argv: list[str]) -> tuple[str, int | str, list[str], int | None, int | None] | None:
+    """FILE, LINE or THEOREM, the tactics, the column and the `sorry`'s number, or None on a usage error (OSError:
+    unreadable --tactics)."""
+    args, col, sorry, from_file = list(argv), None, None, []
     if "--tactics" in args:
         i = args.index("--tactics")
         if i + 1 >= len(args):
@@ -60,18 +64,28 @@ def parse(argv: list[str]) -> tuple[str, int, list[str], int | None] | None:
         del args[i : i + 2]
         if not from_file:
             return None
+    if "--sorry" in args:
+        i = args.index("--sorry")
+        if i + 1 >= len(args) or not args[i + 1].isdigit():
+            return None
+        sorry = int(args[i + 1])
+        del args[i : i + 2]
     if "--col" in args:
         i = args.index("--col")
         if i + 1 >= len(args) or not args[i + 1].isdigit():
             return None
         col = int(args[i + 1])
         del args[i : i + 2]
-    elif len(args) == 4 and args[3].isdigit() and not from_file:  # one tactic with a trailing column
+    elif (
+        len(args) == 4 and args[1].isdigit() and args[3].isdigit() and not from_file
+    ):  # one tactic with a trailing column
         col = int(args.pop())
     tactics = args[2:] + from_file
-    if len(args) < 2 or not args[1].isdigit() or not tactics or not all(t.strip() for t in args[2:]):
+    if len(args) < 2 or not args[1].strip() or not tactics or not all(t.strip() for t in args[2:]):
         return None
-    return args[0], int(args[1]), tactics, col
+    if tactics[0].isdigit():  # a second line number, from a search that found two places
+        return None
+    return args[0], int(args[1]) if args[1].isdigit() else args[1], tactics, col, sorry
 
 
 def first_line(text: str, limit: int = 160) -> str:
@@ -204,7 +218,7 @@ def main(argv: list[str]) -> int:
     if parsed is None:
         print(__doc__.strip())
         return 2
-    name, line, tactics, col = parsed
+    name, line, tactics, col, sorry = parsed
     file = Path(name).resolve()
     if not file.is_file():
         print(f"leanmr-try: no such file: {name}", file=sys.stderr)
@@ -215,6 +229,7 @@ def main(argv: list[str]) -> int:
         return 2
     if LEANBOOST_SRC:
         sys.path.insert(0, LEANBOOST_SRC)
+    from leanboost.places import describe
     from leanboost.session import session_rpc
 
     if len(tactics) == 1:
@@ -232,12 +247,16 @@ def main(argv: list[str]) -> int:
             "max_parallel": PARALLEL,
         }
         wait = TIMEOUT * -(-len(tactics) // PARALLEL)
+    if sorry is not None:
+        req["sorry"] = sorry
     try:
         res = session_rpc(Path(sessions), req, wait + 300)
     except (OSError, ValueError) as exc:
         print(f"leanmr-try: session unavailable ({exc})", file=sys.stderr)
         return 2
     rel = res.get("rel_path") or name
+    if where := describe(res):
+        print(f"at {rel}:{res.get('line')}:{res.get('col')} in {where}")
     return report_one(res, rel) if len(tactics) == 1 else report_many(res, rel)
 
 

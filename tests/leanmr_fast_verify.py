@@ -4,6 +4,7 @@
 import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
+import contextlib
 import io
 import json
 import os
@@ -730,9 +731,10 @@ exit ${{CODE:-0}}
         self.assertIn("3 compiled, 3 fetched", out)
         child = Path(f"/proc/{(self.tmp / 'child').read_text().strip()}/stat")
         deadline = time.monotonic() + 5
-        while child.exists() and ") Z " not in child.read_text():
-            self.assertLess(time.monotonic(), deadline, "a process of the stopped build is still running")
-            time.sleep(0.02)
+        with contextlib.suppress(OSError):  # reading the status of a process that is gone
+            while ") Z " not in child.read_text():
+                self.assertLess(time.monotonic(), deadline, "a process of the stopped build is still running")
+                time.sleep(0.02)
 
     def test_a_remote_that_fails_leaves_the_build_here(self) -> None:
         for reply in ({"ok": False, "error": "no space"}, ConnectionError("gone")):

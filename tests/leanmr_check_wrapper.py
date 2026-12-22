@@ -183,6 +183,14 @@ class TestLeanmrCheckWrapper(unittest.TestCase):
             self.assertIn("This simp argument is unused", out.stdout)
             self.assertEqual(out.returncode, 1)
 
+    def test_a_failed_proof_gets_the_command_that_tries_tactics_there(self) -> None:
+        self.daemon.breaks = True
+        hint = "write `sorry` at the missing step, then: leanmr-try Fix.lean t 'TACTIC' 'TACTIC' ..."
+        self.file.write_text("theorem t (n : Nat) : n + 0 = n := by\n  simp only [Nat.add_zero]\n", encoding="utf-8")
+        out = self.run_check("--no-fix").stdout.splitlines()
+        self.assertEqual(out[-2:-1], [f"leanboost-check: {hint}"])  # just before the summary: `| tail` keeps it
+        self.assertNotIn(hint, self.run_check("--no-fix", LEANMR_CHECK_TRY_HINTS="0").stdout)
+
     def test_a_file_the_session_cannot_check_is_built_with_lake(self) -> None:
         self.daemon.unchecked = True
         out = self.run_check("--no-fix")

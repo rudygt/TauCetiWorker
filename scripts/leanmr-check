@@ -15,8 +15,8 @@ deprecated names with their stated replacement, and character-diff hints such as
 They are kept only if no new diagnostic appears, and each is reported (`--no-fix` or
 LEANMR_CHECK_FIX=0 turns this off). An unknown identifier or constant gets the closest Lean,
 Mathlib and TauCeti theorem names from the checkout's lemma index or the machine-wide lemma store.
-A proof with a failed tactic, an unsolved goal or a `sorry` gets the `leanmr-try` command that tries
-tactics there, for the first two such proofs of a file (LEANMR_CHECK_TRY_HINTS=0 turns this off).
+The goal at a `sorry`, and at a failed tactic whose message does not show it, follows the message,
+for the first three such places of a file (LEANMR_CHECK_GOALS=0 turns this off).
 Lines the project's style check finds too long are errors here too: `leanmr-verify` fails on them.
 """
 
@@ -121,7 +121,7 @@ def main(argv: list[str]) -> int:
     }
     command = [sys.executable, "-m", "leanboost.session", "check", "--session-dir", sessions, "--root", str(root),
                "--timeout", TIMEOUT, "--no-start", "--fix" if fix else "--no-fix",
-               *(["--try-command", "leanmr-try"] if os.environ.get("LEANMR_CHECK_TRY_HINTS", "1") != "0" else []),
+               *(["--goals"] if os.environ.get("LEANMR_CHECK_GOALS", "1") != "0" else []),
                *map(str, files)]
     rc = subprocess.call(command, env=env, cwd=root)
     if rc == UNCHECKED:

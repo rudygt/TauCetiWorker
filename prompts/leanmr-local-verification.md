@@ -19,8 +19,9 @@ Ask the session what a proof step has to prove before you write the step:
 1. **Sketch.** Write the statement and the main steps, with `sorry` for each proof still missing, and run
    `leanmr-check <File.lean>` once. To repair a proof, go on with its first error instead (for
    `unsolved goals`, put `sorry` where the missing step belongs).
-2. **Read the goal.** `leanmr-goals <File.lean> <theorem>` prints the hypotheses and goals at the first `sorry`
-   of that theorem's proof, or at its first error when it has none.
+2. **Read the goal.** The check prints the hypotheses and goal at the first three `sorry`s of the file, below their
+   warning. For another one, `leanmr-goals <File.lean> <theorem>` prints those at the first `sorry` of that theorem's
+   proof, or at its first error when it has none.
 3. **Try candidates on it** without editing the file: `leanmr-try <File.lean> <theorem> '<tactic>' '<tactic>'`
    (for example `leanmr-try TauCeti/Topology/CompactOpen.lean isOpen_foo 'simp [hx]' 'exact?'`) runs each in place
    of the tactic there, side by side from the same goals. It stops at the first that closes them; if none does, it

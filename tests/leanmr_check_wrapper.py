@@ -62,7 +62,7 @@ def diagnostics(text: str, breaks: bool) -> list[dict]:
                 )
             )
         if breaks and "simp only [Nat.add_zero]" in line:
-            diags.append(dict(line=n, col=2, end_line=n, end_col=6, severity="error", message="unsolved goals"))
+            diags.append(dict(line=n, col=2, end_line=n, end_col=6, severity="error", message="`simp` made no progress"))
     return diags
 
 
@@ -87,6 +87,9 @@ class FakeDaemon:
                 req = json.loads(conn.makefile("rb").readline())
                 if req["op"] == "ping":
                     res = {"ok": True}
+                elif req["op"] == "goals":
+                    place = {"line": req["line"], "col": req["col"]}
+                    res = {"ok": True, **place, "goals_before": ["n : Nat\n⊢ n + 0 = n"]}
                 elif self.unchecked:
                     res = {"ok": False, "error": "worker crashed"}
                 else:
@@ -183,13 +186,14 @@ class TestLeanmrCheckWrapper(unittest.TestCase):
             self.assertIn("This simp argument is unused", out.stdout)
             self.assertEqual(out.returncode, 1)
 
-    def test_a_failed_proof_gets_the_command_that_tries_tactics_there(self) -> None:
+    def test_a_failed_tactic_shows_the_goal_it_was_run_on(self) -> None:
         self.daemon.breaks = True
-        hint = "write `sorry` at the missing step, then: leanmr-try Fix.lean t 'TACTIC' 'TACTIC' ..."
         self.file.write_text("theorem t (n : Nat) : n + 0 = n := by\n  simp only [Nat.add_zero]\n", encoding="utf-8")
-        out = self.run_check("--no-fix").stdout.splitlines()
-        self.assertEqual(out[-2:-1], [f"leanboost-check: {hint}"])  # just before the summary: `| tail` keeps it
-        self.assertNotIn(hint, self.run_check("--no-fix", LEANMR_CHECK_TRY_HINTS="0").stdout)
+        shown = "made no progress\ngoal at this tactic on line 2:\nn : Nat\n⊢ n + 0 = n\n"
+        out = self.run_check("--no-fix").stdout
+        self.assertIn(shown, out)
+        self.assertNotIn("leanmr-try", out)
+        self.assertNotIn("goal at", self.run_check("--no-fix", LEANMR_CHECK_GOALS="0").stdout)
 
     def test_a_line_the_style_check_rejects_is_an_error_after_the_summary(self) -> None:
         long = "-- " + "é" * 98

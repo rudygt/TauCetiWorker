@@ -58,7 +58,10 @@ server.listen()
 while True:
     conn, _ = server.accept()
     with conn:
-        op = json.loads(conn.makefile("rb").readline())["op"]
+        request = json.loads(conn.makefile("rb").readline())
+        op = request["op"]
+        if op == "build":
+            (root / "build.json").write_text(json.dumps(request))
         reply = {"ok": True, "mnt": os.readlink("/proc/self/ns/mnt"),
                  "seen": sorted(os.listdir(root / "target"))}
         conn.sendall(json.dumps(reply).encode() + b"\n")
@@ -302,6 +305,23 @@ class LeanMRSessionMount(unittest.TestCase):
         self.assertNotIn(leanmr_session.NO_START, self.env)
         self.assertTrue(any("remote=worker@example.invalid" in line for line in self.logs))
 
+    def test_the_remote_server_gets_ready_for_the_round_meanwhile(self):
+        self.env["TAUCETI_LEANBOOST_REMOTE"] = "worker@example.invalid"
+        with patch.object(leanmr_session, "_unchanged_imports", return_value=("c" * 40, ["TauCeti.A", "TauCeti.B.C"])):
+            with self.session():
+                deadline = time.monotonic() + 10
+                while not any("ready for this round" in line for line in self.logs):
+                    self.assertLess(time.monotonic(), deadline, self.logs)
+                    time.sleep(0.05)
+        request = json.loads((self.root / "build.json").read_text())
+        self.assertEqual((request["base"], request["targets"]), ("c" * 40, ["+TauCeti.A", "+TauCeti.B.C"]))
+
+    def test_a_round_without_a_remote_server_prepares_none(self):
+        with patch.object(leanmr_session, "_prepare_remote", side_effect=AssertionError("there is no server")):
+            with self.session() as agent_prefix:
+                self.assertNotEqual(agent_prefix(), self.view)
+        self.assertFalse((self.root / "build.json").exists())
+
     def test_the_agents_lake_build_is_a_check_and_the_rest_is_the_real_lake(self):
         real = self.root / "real"
         real.mkdir()
@@ -386,6 +406,40 @@ class LeanMRSessionMount(unittest.TestCase):
             run = self.agent(agent_prefix(), "python3 -c 'import os; print(os.environ.get(\"LEANBOOST_CONFIG\"))'")
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(run.stdout.strip(), os.devnull)
+
+
+class UnchangedImports(unittest.TestCase):
+    def test_what_the_changed_files_import_but_do_not_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+                done = subprocess.run(["git", *identity, *args], cwd=root, check=True, capture_output=True, text=True)
+                return done.stdout.strip()
+
+            def write(name, text):
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text)
+
+            git("init", "-q")
+            for name in ("A", "B/C", "D", "E"):
+                write(f"TauCeti/{name}.lean", "def x := 1\n")
+            git("add", "-A")
+            git("commit", "-qm", "main")
+            base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", base)
+            self.assertEqual(leanmr_session._unchanged_imports(root), (base, ["TauCeti.A"]))
+            write(
+                "TauCeti/B/C.lean",
+                "module\n\npublic import TauCeti.A\nimport all TauCeti.D\nimport Mathlib.Order.Basic\n"
+                "import TauCeti.New\nimport TauCeti.Gone\n",
+            )
+            write("TauCeti/New.lean", "import TauCeti.B.C\n")
+            (root / "TauCeti/E.lean").unlink()
+            git("add", "-A")
+            git("commit", "-qm", "branch")
+            self.assertEqual(leanmr_session._unchanged_imports(root), (base, ["TauCeti.A", "TauCeti.D"]))
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ from tauceti_worker import agents, leanmr_session, shared_mathlib
 from tauceti_worker.paths import HERE, user_data_root
 
 NAME = "smoke"
-A, B = "TauCeti/Order/LeanboostSmokeA.lean", "TauCeti/Order/LeanboostSmokeB.lean"
+A, B, C = (f"TauCeti/Order/LeanboostSmoke{x}.lean" for x in "ABC")
 HEADER = """/-
 Copyright (c) 2026 The Tau Ceti contributors. All rights reserved.
 Released under Apache 2.0 license as described in the file LICENSE.
@@ -63,6 +63,15 @@ FILE_B = (
     + """/-- True only for the edited number. -/
 theorem leanboostSmoke_add_one : leanboostSmoke + 1 = 6 := by
   rw [leanboostSmoke_eq]
+
+end TauCeti
+"""
+)
+FILE_C = (
+    HEADER.format("TauCeti.Order.LeanboostSmokeA\npublic import Mathlib.Order.Lattice")
+    + """/-- True only for the first number. -/
+theorem leanboostSmoke_eq_four : leanboostSmoke = 4 :=
+  leanboostSmoke_eq
 
 end TauCeti
 """
@@ -118,6 +127,7 @@ def main() -> int:
     logdir = user_data_root() / "logs" / f"leanmr-{NAME}"
     logdir.mkdir(parents=True, exist_ok=True)
     there = "" if args.local else r"remote server builds"
+    one_build = rf"(?!.*{there}.*{there}).*{there}" if there else ""
     script = lambda name: f"{shlex.quote(sys.executable)} {shlex.quote(str(HERE / 'scripts' / name))}"  # noqa: E731
     check, goals, attempt = script("leanmr-check"), script("leanmr-goals"), script("leanmr-try")
     good, edited = FILE_A.format(4, 4, "rfl"), FILE_A.format(5, 5, "rfl")
@@ -136,7 +146,9 @@ def main() -> int:
         ("an importer sees the import before its edit", {B: FILE_B}, f"{check} {B}", 1, r"SmokeB\.lean:\d+:\d+: error"),
         ("an edited import is compiled first" + (", on the server" if there else ""), {A: edited}, f"{check} {B}", 0,
          rf"(?s){there}.*0 error\(s\)"),
-        ("lake build checks", None, "lake build TauCeti.Order.LeanboostSmokeA", 0, r"nothing was built"),
+        ("files checked together need one build", {A: good, B: FILE_B.replace("= 6", "= 5"), C: FILE_C},
+         f"{check} {B} {C}", 0, rf"(?s)\A{one_build}.*SmokeC\.lean: 0 error"),
+        ("lake build checks", {A: edited, B: FILE_B, C: None}, "lake build TauCeti.Order.LeanboostSmokeA", 0, r"nothing was built"),
         ("the other lake commands are Lake's", None, "lake --version", 0, r"Lake version"),
         ("a push before the verification is refused", None, f"{commit}; {push} smoke", 80, r"has not passed"),
         ("the full verification passes" + (", built and linted on the server" if there else ""), None, verify, 0,
@@ -168,7 +180,10 @@ def main() -> int:
         )
         for label, files, command, code, pattern in steps:
             for name, text in (files or {}).items():
-                (checkout / name).write_text(text, encoding="utf-8")
+                if text is None:
+                    (checkout / name).unlink()
+                else:
+                    (checkout / name).write_text(text, encoding="utf-8")
             started = time.monotonic()
             run = subprocess.run(
                 [*agent_prefix(), "bash", "-c", command],

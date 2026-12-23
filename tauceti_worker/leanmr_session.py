@@ -16,6 +16,7 @@ import json
 import math
 import os
 import pwd
+import re
 import shlex
 import shutil
 import signal
@@ -23,6 +24,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -42,6 +44,7 @@ READY_SECONDS = 60.0
 INDEX_SECONDS = 1800.0  # a checkout's first index on a slower host; later rounds rescan only what was rebuilt
 STOP_SECONDS = 15.0
 STALE_SECONDS = 7 * 3600  # longer than a round may run
+PREPARE_SECONDS = 60.0  # then the server stops: an agent's own build may be waiting
 SOCKET = "session.sock"
 # The longest socket path leanboost listens on as given: a Unix socket path holds 107 bytes, and it first
 # binds a temporary name up to 12 longer. Past that it listens on an alias in /tmp, where `_request` does not look.
@@ -316,6 +319,50 @@ def remote_ready(remote: dict[str, str], cwd: Path, env: dict, logdir: Path, log
     return True
 
 
+def _unchanged_imports(cwd: Path) -> tuple[str, list[str]] | None:
+    """The commit the round's branch started from, and the library modules its changed files import but do not change."""
+
+    def git(*args: str) -> list[str]:
+        done = subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True, timeout=60)
+        return done.stdout.splitlines()
+
+    base = git("merge-base", "HEAD", "origin/main")[0]
+    changed = git("diff", "--name-only", "--diff-filter=d", base, "--", "TauCeti/*.lean")
+    imports: set[str] = set()
+    for name in changed:
+        text = (cwd / name).read_text(encoding="utf-8")
+        imports.update(re.findall(r"^(?:public )?(?:meta )?import (?:all )?(TauCeti\.\S+)", text, re.MULTILINE))
+    sources = {module: module.replace(".", "/") + ".lean" for module in imports}
+    unchanged = sorted(m for m, f in sources.items() if f not in changed and (cwd / f).is_file())
+    if not unchanged:  # a new branch: any module makes the server get ready
+        first = next((f for f in git("ls-files", "TauCeti/*.lean") if (cwd / f).is_file()), None)
+        unchanged = [first.removesuffix(".lean").replace("/", ".")] if first else []
+    return (base, unchanged) if unchanged else None
+
+
+def _prepare_remote(sessions: Path, cwd: Path, log=print) -> None:
+    """Have the server check out this round's commit and get the modules its files need, while the agent still reads.
+
+    Else the first check that needs a build waits for that, about half a minute. Nothing depends on this: it only
+    fills the server's checkout and cache."""
+    started = time.monotonic()
+    try:
+        if not (found := _unchanged_imports(cwd)):
+            return
+        base, modules = found
+        request = {"op": "build", "base": base, "targets": [f"+{m}" for m in modules], "iofail": False}
+        done = _request(sessions, {**request, "timeout": PREPARE_SECONDS}, PREPARE_SECONDS)
+        what = (
+            "ready for this round"
+            if done.get("ok")
+            else f"not prepared ({str(done.get('error')).splitlines()[-1][:200]})"
+        )
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError) as error:
+        what = f"not prepared ({type(error).__name__}: {error})"
+    if (sessions / SOCKET).exists():  # else the round is over
+        log(f"leanmr: remote server {what} after {time.monotonic() - started:.0f}s")
+
+
 def _round_lake(sessions: Path, env: dict) -> Path | None:
     """A directory with a `lake` that checks `lake build <modules>` in the round's session (`scripts/leanmr-lake`) and
     passes everything else to the real one. For the agent's PATH only: the daemon needs the real `lake`.
@@ -451,6 +498,8 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         env.update({SESSION: str(sessions), ROOT: str(cwd), NO_START: "1"})
         where = f"{sessions}; remote={remote['LEANBOOST_REMOTE']}" if remote else str(sessions)
         log(f"leanmr: session ready ({where}); the agent joins its mount namespace")
+        if remote:
+            threading.Thread(target=_prepare_remote, args=(sessions, cwd, log), daemon=True).start()
         index_lemmas(joined, cwd, {**env, **leanboost}, logdir, log)
         if not remote and preload is None:
             _start_native_background(env, log)

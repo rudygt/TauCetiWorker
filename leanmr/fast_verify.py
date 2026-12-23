@@ -49,9 +49,10 @@ BOUNDARY = re.compile(r"(?m)^\s*(?:public\s+)?import\s+(?:TauCetiRoadmap|TauCeti
 MAX_TARGETS = 10_000
 HEADER_PREFIX = 16_384
 GRAPH_CACHE_ENTRIES = 4
-# Most builds end well before this; one that does not has many modules to compile, or a heavy one.
+# How long a build may run here before the round's remote server gets it.
 REMOTE_AFTER_SECONDS = 0.0
 REMOTE_BUILD_SECONDS = 7200.0
+REMOTE_LINT_SECONDS = 1800.0
 
 
 def run_official(argv: list[str]) -> None:
@@ -1018,6 +1019,81 @@ def _environment_captured(ctx: Context, procs: list[subprocess.Popen], lock: thr
     )
 
 
+def _scripts_with(directory: Path, names: list[str]) -> dict[str, str]:
+    """The scripts `names` and those they use, with their text: every file of the directory that
+    a shell or Python one of them mentions outside a comment line."""
+    files = {path.name: path for path in directory.iterdir() if path.is_file()}
+    found: dict[str, str] = {}
+    todo = list(names)
+    while todo:
+        name = todo.pop()
+        if name in found:
+            continue
+        text = found[name] = files[name].read_text(encoding="utf-8")
+        if not name.endswith((".sh", ".py")):
+            continue
+        words = set(re.findall(r"[\w.-]+", re.sub(r"(?m)^\s*#.*$", "", text)))
+        todo += [other for other in files if other in words or (other.endswith(".py") and other[:-3] in words)]
+    return found
+
+
+def _remote_lints(
+    ctx: Context, session: Path, procs: list[subprocess.Popen], lock: threading.Lock
+) -> dict[str, dict] | None:
+    """The style check and the environment linters run on the round's remote server, which has the build's outputs:
+    `{"style": {"rc", "seconds", "output"}, "environment": ...}`. None when they have to run here."""
+    env = {
+        "TAUCETI_PROJECT_ROOT": "{root}",
+        "TAUCETI_TRUSTED_SCRIPTS": "{scripts}",
+        "TAUCETI_LOCAL_LINT_CACHE": "{cache}/local-lint",
+        "LINT_CHANGED_ONLY": "1",
+        "LINT_ONLY_MODULES": "{scripts}/leanmr-modules.txt",
+    }
+    commands = {
+        "style": ["bash", "-o", "pipefail", "{scripts}/lint-style.sh"],
+        "environment": ["python3", "{scripts}/local_lint.py", "--modules", "{scripts}/leanmr-modules.txt"],
+    }
+    began = time.monotonic()
+    try:
+        scripts = _scripts_with(ctx.official.SCRIPTS, ["lint-style.sh", "local_lint.py", "LocalLint.lean"])
+        scripts["leanmr-modules.txt"] = ctx.modules_file.read_text()
+        request = {
+            "op": "build",
+            "targets": [f"+{module}" for module in ctx.modules],
+            "base": ctx.merge_base,
+            "timeout": REMOTE_LINT_SECONDS,
+            "checks": {
+                "scripts": scripts,
+                "commands": [{"name": name, "argv": argv, "env": env} for name, argv in commands.items()],
+            },
+        }
+        command = [sys.executable, str(HERE / "remote_checks.py"), str(session), str(REMOTE_LINT_SECONDS + 300)]
+        proc = subprocess.Popen(
+            command, env=ctx.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        with lock:
+            procs.append(proc)
+        out, err = proc.communicate(json.dumps(request))
+        if proc.returncode:
+            raise ValueError((err.strip().splitlines() or [f"exit {proc.returncode}"])[-1])
+        reply = json.loads(out)
+        checks = {check["name"]: check for check in reply.get("checks") or []}
+        if checks.keys() != commands.keys():
+            raise ValueError(reply.get("error") or "the build there failed")
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"leanmr-verify: no lint on the remote server ({exc}); running it here", flush=True)
+        return None
+    seconds = time.monotonic() - began
+    print(f"leanmr-verify: style and environment linters ran on the remote server in {seconds:.1f}s", flush=True)
+    return checks
+
+
+def _lint_result(name: str, check: dict) -> tuple[bytes, bytes, float, Exception | None]:
+    """A lint of the remote server in the form of one that ran here."""
+    out, code = check["output"].encode(), check["rc"]
+    return out, b"", check["seconds"], subprocess.CalledProcessError(code, name, output=out, stderr=b"") if code else None
+
+
 PHASES = (
     Phase("sources", sources),
     Phase("build", build),
@@ -1074,10 +1150,13 @@ def verify(ctx: Context) -> int:
         _ = ctx.base_paths
 
         # Run read-only style and dot-notation checks concurrently with build -> axioms -> module-system -> environment,
-        # replaying captured output in exact canonical phase order.
+        # replaying captured output in exact canonical phase order. With a remote server in the round, style and
+        # environment run there instead, both at once, as soon as the build is done.
+        remote = _remote_session(ctx.env) if ctx.modules and _remote_after(ctx.env) is not None else None
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            style_fut = pool.submit(timed_captured, _style_captured)
+            style_fut = pool.submit(timed_captured, _style_captured) if remote is None else None
             dot_fut = pool.submit(timed_captured, _dot_notation_captured)
+            lint_fut = None
             try:
                 for name, fn in (
                     ("build", build),
@@ -1090,13 +1169,19 @@ def verify(ctx: Context) -> int:
                         fn(ctx)
                     finally:
                         timings.append(f"{name} {time.monotonic() - began:.1f}")
-                env_fut = pool.submit(timed_captured, _environment_captured)
+                    if name == "build" and remote is not None:
+                        lint_fut = pool.submit(_remote_lints, ctx, remote, procs, procs_lock)
+                lints = lint_fut.result() if lint_fut is not None else None
+                env_fut = None
+                if lints is None:
+                    style_fut = style_fut or pool.submit(timed_captured, _style_captured)
+                    env_fut = pool.submit(timed_captured, _environment_captured)
             except BaseException:
                 terminate_background()
                 raise
 
             for name, fut in (("style", style_fut), ("dot-notation", dot_fut), ("environment", env_fut)):
-                out, err, elapsed, exc = fut.result()
+                out, err, elapsed, exc = _lint_result(name, lints[name]) if fut is None else fut.result()
                 timings.append(f"{name} {elapsed:.1f}")
                 if exc is not None:
                     terminate_background()

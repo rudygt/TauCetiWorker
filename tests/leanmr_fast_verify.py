@@ -547,9 +547,7 @@ class TestFastVerify(unittest.TestCase):
         SCRIPTS = Path(tauceti_tools.__file__).parent / "assets/scripts"
         root = self._git_project()
         (root / "lake-manifest.json").write_text("{}\n")
-        (root / "TauCeti/B.lean").write_text(
-            "module\nnamespace TauCeti\nstructure Old : Type where\nend TauCeti\n"
-        )
+        (root / "TauCeti/B.lean").write_text("module\nnamespace TauCeti\nstructure Old : Type where\nend TauCeti\n")
         subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
         subprocess.run(["git", "-C", str(root), "commit", "-qm", "base owns TauCeti.Old"], check=True)
         head = subprocess.run(
@@ -557,7 +555,8 @@ class TestFastVerify(unittest.TestCase):
         ).stdout.strip()
         manifest_key = subprocess.run(
             ["git", "-C", str(root), "rev-parse", f"{head}:lake-manifest.json"],
-            capture_output=True, text=True,
+            capture_output=True,
+            text=True,
         ).stdout.strip()
         version = repr((sys.version_info[:2], unicodedata.unidata_version)).encode()
         digest = hashlib.sha256((SCRIPTS / "lean_source.py").read_bytes() + version).hexdigest()[:16]
@@ -761,6 +760,143 @@ exit ${{CODE:-0}}
                     self.build(**env)
             run.assert_called_once()
         self.assertEqual(self.asked, [])
+
+
+class TestRemoteLints(unittest.TestCase):
+    """verify: with a remote server in the round, the style check and the environment linters run there."""
+
+    SESSION = """import json, pathlib, sys, time
+def session_rpc(session, req, timeout):
+    if req["op"] == "ping":
+        return {"ok": True, "engine": (session / "engine").read_text()}
+    (session / "asked.json").write_text(json.dumps(req))
+    if (session / "slow").exists():
+        time.sleep(60)
+    return json.loads((session / "reply.json").read_text())
+"""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-remote-lints-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "src/leanboost").mkdir(parents=True)
+        (self.tmp / "src/leanboost/__init__.py").write_text("")
+        (self.tmp / "src/leanboost/session.py").write_text(self.SESSION)
+        scripts = self.tmp / "scripts"
+        scripts.mkdir()
+        for name, text in {
+            "lint-style.sh": '# like unrelated.py\n. "$S/helper.sh"; python3 "$S/lines.py"',
+            "helper.sh": "true",
+            "lines.py": "import shared",
+            "shared.py": "",
+            "local_lint.py": "",
+            "LocalLint.lean": "-- unrelated.py",
+            "unrelated.py": "",
+        }.items():
+            (scripts / name).write_text(text)
+        (self.tmp / "modules.txt").write_text("T.A\n")
+        self.engine("remote")
+        self.reply(style=(0, "style there\n"), environment=(0, "linters there\n"))
+
+    def engine(self, name: str) -> None:
+        (self.tmp / "engine").write_text(name)
+
+    def reply(self, **checks: tuple[int, str]) -> None:
+        found = [{"name": n, "rc": rc, "seconds": 1.5, "output": out} for n, (rc, out) in checks.items()]
+        (self.tmp / "reply.json").write_text(json.dumps({"ok": True, "rc": 0, **({"checks": found} if found else {})}))
+
+    def verify(self, fails: str = "", **env: str) -> tuple[int, str, list[str]]:
+        """The exit status, the output, and the phases that ran here."""
+        import leanboost.session
+
+        ran: list[str] = []
+
+        def phase(name):
+            def run(ctx, *_):
+                ran.append(name)
+                if name == fails:
+                    while (self.tmp / "slow").exists() and not (self.tmp / "asked.json").exists():
+                        time.sleep(0.02)
+                    raise subprocess.CalledProcessError(7, name)
+                return f"{name} here\n".encode(), b""
+
+            return run
+
+        ctx = SimpleNamespace(
+            env={**os.environ, "PYTHONPATH": str(self.tmp / "src"), "LEANMR_SESSION_DIR": str(self.tmp), **env},
+            official=SimpleNamespace(SCRIPTS=self.tmp / "scripts", Violation=type("Violation", (Exception,), {})),
+            modules=["T.A"],
+            merge_base="f" * 40,
+            modules_file=self.tmp / "modules.txt",
+            changed_paths_file=None,
+            base_paths=None,
+            build_scope=1,
+            full_affected=1,
+            build_waves=1,
+        )
+        names = ("sources", "build", "shims", "axioms", "module_system")
+        captured = {"_style_captured": "style", "_dot_notation_captured": "dot", "_environment_captured": "environment"}
+        stub = {}
+        exec(self.SESSION, stub)
+        out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True)
+        with (
+            patch.multiple(fast_verify, **{n: phase(n) for n in names}, **{f: phase(n) for f, n in captured.items()}),
+            patch.object(leanboost.session, "session_rpc", stub["session_rpc"]),
+            patch("sys.stdout", out),
+        ):
+            code = fast_verify.verify(ctx)
+        return code, out.buffer.getvalue().decode(), ran
+
+    def test_both_run_there_after_the_build(self) -> None:
+        code, out, ran = self.verify()
+        self.assertEqual(code, 0, out)
+        self.assertCountEqual(ran, ["sources", "build", "dot", "shims", "axioms", "module_system"])
+        self.assertLess(out.index("style there"), out.index("dot here"))  # in the order of the phases
+        self.assertLess(out.index("dot here"), out.index("linters there"))
+        self.assertIn("style 1.5, dot-notation", out)
+        asked = json.loads((self.tmp / "asked.json").read_text())
+        self.assertEqual((asked["targets"], asked["base"]), (["+T.A"], "f" * 40))
+        self.assertEqual(
+            sorted(asked["checks"]["scripts"]),
+            [
+                "LocalLint.lean",
+                "helper.sh",
+                "leanmr-modules.txt",
+                "lines.py",
+                "lint-style.sh",
+                "local_lint.py",
+                "shared.py",
+            ],
+        )
+
+    def test_a_finding_there_fails_the_verify(self) -> None:
+        for finding in ("style", "environment"):
+            self.reply(**{**{"style": (0, "fine\n"), "environment": (0, "fine\n")}, finding: (1, "bad thing\n")})
+            code, out, _ = self.verify()
+            self.assertEqual(code, 1)
+            self.assertIn("bad thing", out)
+            self.assertIn("FAIL (exit 1)", out)
+
+    def test_they_run_here_without_a_usable_answer(self) -> None:
+        self.reply()  # the build there failed
+        code, out, ran = self.verify()
+        self.assertEqual(code, 0, out)
+        self.assertIn("running it here", out)
+        self.assertLess({"style", "environment"}, set(ran))
+        (self.tmp / "reply.json").write_text("no JSON")
+        self.assertLess({"style", "environment"}, set(self.verify()[2]))
+        (self.tmp / "asked.json").unlink()
+        self.assertLess({"style", "environment"}, set(self.verify(LEANMR_VERIFY_REMOTE_AFTER="off")[2]))
+        self.engine("local")
+        self.assertLess({"style", "environment"}, set(self.verify()[2]))
+        self.assertFalse((self.tmp / "asked.json").exists())
+
+    def test_a_failure_here_stops_the_lints_there(self) -> None:
+        (self.tmp / "slow").write_text("")
+        began = time.monotonic()
+        code, _, ran = self.verify(fails="axioms")
+        self.assertEqual(code, 7)
+        self.assertNotIn("module_system", ran)
+        self.assertLess(time.monotonic() - began, 20)
 
 
 class TestInterfaceCutoff(unittest.TestCase):

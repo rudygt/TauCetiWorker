@@ -16,7 +16,7 @@ dependencies = [
     "cryptography>=42",
     "anthropic>=2.12,<3",
     # The LeanMR rounds' session, checks and lemma lookup (TAUCETI_LEANMR=1); LEANBOOST_SRC runs a source tree instead.
-    "leanboost @ git+https://github.com/rudygt/leanboost@63a69a68994371a4a61ca0bf926c8d6ded74fdff",
+    "leanboost @ git+https://github.com/rudygt/leanboost@9362f00558509a9c1a11de89bd9012d3be48ee5a",
 ]
 
 # The TauCetiTools commit Worker CI tests against. CI runs `.github/scripts/tools-pin.sh apply`,

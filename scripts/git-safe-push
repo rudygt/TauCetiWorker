@@ -69,6 +69,15 @@ fi
 # 2) Branch-level CAS push. expected="" ⇒ create-only; else must still equal the observed oid.
 # Resolve HEAD once: the oid pushed is the oid later recorded as published, even if HEAD moves.
 OID="$(git rev-parse --verify "${TAUCETI_PUSH_OID:-HEAD}^{commit}")" || infra_die "publication does not name a commit"
+# In a LeanMR round (LEANMR_VERIFIED) only what leanmr-verify passed is pushed: exactly these files, or no change to
+# the branch's files at all (an empty commit that restarts CI). LEANMR_PUSH_GATE=0 in the worker turns this off.
+if [[ -n "${LEANMR_VERIFIED:-}" ]]; then
+    TREE="$(git rev-parse --verify "$OID^{tree}")" || infra_die "cannot read the files of $OID"
+    if ! grep -qxF "$TREE" "$LEANMR_VERIFIED" 2>/dev/null &&
+        [[ -z "$EXPECT" || "$(git rev-parse --verify --quiet "$EXPECT^{tree}")" != "$TREE" ]]; then
+        infra_die "nothing was pushed: leanmr-verify has not passed on exactly the files of ${OID:0:12}. Commit all your changes, run leanmr-verify, and push when it says PASS."
+    fi
+fi
 DEST="$REF"
 [[ "$DEST" == refs/* ]] || DEST="refs/heads/$REF"
 echo "git-safe-push: $REMOTE ${OID:0:12}:$REF (--force-with-lease=$REF:${EXPECT:-<create-only>})" >&2

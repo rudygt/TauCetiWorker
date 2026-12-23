@@ -41,6 +41,10 @@ if args[0] == "remote":
     (root / "remote-setup.json").write_text(json.dumps({"argv": args, "target": os.environ.get("LEANBOOST_REMOTE")}))
     sys.exit(int(os.environ.get("STUB_REMOTE_EXIT", "0")))
 sessions, root = Path(args[args.index("--session-dir") + 1]), Path(args[args.index("--root") + 1])
+if args[0] == "check":
+    files = [a for a in args if a.endswith(".lean")]
+    print("check", *(os.path.relpath(f, root) for f in files), flush=True)
+    sys.exit(any("Bad" in f for f in files))
 (root / "pid").write_text(str(os.getpid()))
 (root / "daemon-env.json").write_text(
     json.dumps({k: v for k, v in os.environ.items() if "LEANBOOST" in k})
@@ -298,53 +302,58 @@ class LeanMRSessionMount(unittest.TestCase):
         self.assertNotIn(leanmr_session.NO_START, self.env)
         self.assertTrue(any("remote=worker@example.invalid" in line for line in self.logs))
 
-    def test_the_agents_lake_build_goes_through_leanboost_with_a_remote(self):
+    def test_the_agents_lake_build_is_a_check_and_the_rest_is_the_real_lake(self):
         real = self.root / "real"
         real.mkdir()
         (real / "lake").write_text('#!/bin/sh\necho "real $*"\n')
         (real / "lake").chmod(0o755)
-        (self.root / "src/leanboost/lake.py").write_text("import sys; print('leanboost', *sys.argv[1:])")
-        path = self.env["PATH"] = f"{real}{os.pathsep}{self.env['PATH']}"
-        script = "lake build 'T.A B'; LEANBOOST_LAKE=local lake build T.A; lake env printenv; lake"
-        with patch.object(leanmr_session, "native", return_value=None):
-            with patch.object(leanmr_session, "_start_native_background"), self.session() as agent_prefix:
-                self.assertEqual(self.env["PATH"], path)  # no remote server: the real lake
-            self.env["TAUCETI_LEANBOOST_REMOTE"] = "worker@example.invalid"
-            with self.session() as agent_prefix:
-                daemon_path = Path(f"/proc/{int((self.root / 'pid').read_text())}/environ").read_bytes().split(b"\0")
-                self.assertIn(f"PATH={path}".encode(), daemon_path)
-                run = self.agent(agent_prefix(), script)
-                sessions = self.env[leanmr_session.SESSION]
-        self.assertEqual(
-            run.stdout.splitlines(),
-            [
-                f"leanboost --session-dir {sessions} --lake {real}/lake -- build T.A B",
-                "real build T.A",
-                "real env printenv",
-                "real ",
-            ],
-            run.stderr,
-        )
-        self.assertEqual(self.env["PATH"], path)
-
-    def test_the_agents_lake_does_not_loop_with_the_workers_own_wrapper(self):
-        real = self.root / "real"
-        real.mkdir()
-        (real / "lake").write_text('#!/bin/sh\necho "real $*"\n')
-        (real / "lake").chmod(0o755)
-        (self.root / "src/leanboost/lake.py").write_text(
-            "import os, sys; a = sys.argv; i = a.index('--lake') + 1; os.execv(a[i], [a[i], *a[i + 2:]])"
-        )
+        (self.root / "T").mkdir()
+        for name in ("A", "B", "Bad"):
+            (self.root / f"T/{name}.lean").write_text("")
+        # The worker's own wrapper runs the next `lake` on the PATH: the round's must not be that one again.
         wrapper = Path(__file__).resolve().parents[1] / "scripts"
         self.assertTrue((wrapper / "lake").is_file())
-        self.env["PATH"] = os.pathsep.join([str(wrapper), str(real), self.env["PATH"]])
         for key in ("TAUCETI_SHARED_MATHLIB_VIEW", "TAUCETI_PR_CACHE_INSTALLED"):
             self.env.pop(key, None)
-        self.env["TAUCETI_LEANBOOST_REMOTE"] = "worker@example.invalid"
-        with self.session() as agent_prefix:
-            self.assertTrue(self.env["PATH"].startswith(self.env[leanmr_session.SESSION]))
-            run = self.agent(agent_prefix(), "lake build T.A; LEANBOOST_LAKE=local lake build T.A; lake --version")
-        self.assertEqual(run.stdout.splitlines(), ["real build T.A", "real build T.A", "real --version"], run.stderr)
+        path = self.env["PATH"] = os.pathsep.join([str(wrapper), str(real), self.env["PATH"]])
+        done = "lake build: checked {} module(s) with leanmr-check, {}; nothing was built. " + (
+            "leanmr-verify runs the real build after your last edit."
+        )
+        cases = [
+            ("lake build T.A 2>&1", ["check T/A.lean", done.format(1, "no errors")]),
+            ("lake build --iofail +T.A T/B.lean T.A", ["check T/A.lean T/B.lean", done.format(2, "no errors")]),
+            ("lake build T.Bad || echo failed", ["check T/Bad.lean", done.format(1, "with errors"), "failed"]),
+            ("LEANMR_LAKE=real lake build T.A", ["real build T.A"]),
+            ("lake build", ["real build"]),
+            ("lake build T", ["real build T"]),
+            ("lake build T.A T.Gone", ["real build T.A T.Gone"]),
+            ("lake build T.A:olean", ["real build T.A:olean"]),
+            ("lake build -d x T.A", ["real build -d x T.A"]),
+            ("cd T && lake build T.A", ["real build T.A"]),
+            ("lake env printenv", ["real env printenv"]),
+            ("lake --version", ["real --version"]),
+            ("lake", ["real "]),
+        ]
+        with patch.object(leanmr_session, "native", return_value=None):
+            with patch.object(leanmr_session, "_start_native_background"), self.session() as agent_prefix:
+                daemon_path = Path(f"/proc/{int((self.root / 'pid').read_text())}/environ").read_bytes().split(b"\0")
+                self.assertIn(f"PATH={path}".encode(), daemon_path)  # its import builds need the real one
+                for script, lines in cases:
+                    run = self.agent(agent_prefix(), script)
+                    self.assertEqual(run.stdout.splitlines(), lines, (script, run.stderr))
+        self.assertEqual(self.env["PATH"], path)
+
+    def test_each_round_starts_with_nothing_verified_unless_the_gate_is_off(self):
+        verified = self.root / "state/leanmr-verified"
+        verified.write_text("from another round\n")
+        with patch.object(leanmr_session, "native", return_value=None):
+            with patch.object(leanmr_session, "_start_native_background"), self.session():
+                self.assertEqual(self.env[leanmr_session.VERIFIED], str(verified))
+                self.assertFalse(verified.exists())
+            self.assertNotIn(leanmr_session.VERIFIED, self.env)
+            self.env["LEANMR_PUSH_GATE"] = "0"
+            with patch.object(leanmr_session, "_start_native_background"), self.session():
+                self.assertNotIn(leanmr_session.VERIFIED, self.env)
 
     def test_a_round_runs_lean_here_when_the_remote_is_not_usable(self):
         self.env.update({"TAUCETI_LEANBOOST_REMOTE": "worker@example.invalid", "STUB_REMOTE_EXIT": "1"})

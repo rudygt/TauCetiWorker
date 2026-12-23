@@ -2322,6 +2322,7 @@ def _ensure_scripts_executable() -> None:
         "lean",
         "leanmr-check",
         "leanmr-goals",
+        "leanmr-lake",
         "leanmr-try",
         "leanmr-verify",
         "leanmr-lookup",

@@ -52,7 +52,7 @@ def relative(root: Path, file: Path) -> str:
 def fallback(root: Path, files: list[Path], why: str) -> int:
     modules = [".".join(Path(relative(root, f)).with_suffix("").parts) for f in files]
     print(f"leanmr-check: {why}; running lake build {' '.join(modules)}", flush=True)
-    return subprocess.call(["lake", "build", *modules], cwd=root)
+    return subprocess.call(["lake", "build", *modules], cwd=root, env={**os.environ, "LEANMR_LAKE": "real"})
 
 
 def long_lines(root: Path, files: list[Path]) -> bool:

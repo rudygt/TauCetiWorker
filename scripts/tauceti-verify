@@ -11,6 +11,7 @@ script_dir = Path(__file__).resolve().parent
 location = script_dir.parent
 if (script_dir / "tauceti_worker").is_dir():
     location = script_dir  # Bubble's /opt/round layout, including Python safe-path mode.
+os.environ["LEANMR_LAKE"] = "real"  # a LeanMR round's own `lake` only checks
 sys.path.insert(0, str(location.parent if location.name == "tauceti_worker" else location))
 python = os.environ.get("TAUCETI_VERIFY_PYTHON")
 if python and Path(python).resolve() != Path(sys.executable).resolve():

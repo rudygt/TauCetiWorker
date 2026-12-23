@@ -678,7 +678,7 @@ def lake_build(ctx: Context, targets: list[str], env: dict) -> None:
     seconds first, or `off` keeps it here). The remote only fills the Lake cache: the build here that follows gives the
     verdict and the messages, and compiles whatever the remote did not deliver."""
     command = ["lake", "build", "--iofail", *targets]
-    env = {**env, "LEANBOOST_LAKE": "local"}  # the round's own `lake` would ask the remote server again
+    env = {**env, "LEANMR_LAKE": "real"}  # the round's own `lake` only checks
     after = _remote_after(env)
     session = _remote_session(env) if targets and after is not None else None
     if session is not None and not after:
@@ -933,9 +933,7 @@ def _dot_notation_command(ctx: Context) -> tuple[list[str], tempfile.TemporaryDi
     base_owned, now_owned = owned(ctx.base_tree(paths)), owned(ctx.root)
     added, removed = now_owned - base_owned, base_owned - now_owned
     try:
-        keys = ctx.git(
-            "rev-parse", f"{ctx.merge_base}:lake-manifest.json", f"{ctx.merge_base}:{ctx.library}"
-        ).split()
+        keys = ctx.git("rev-parse", f"{ctx.merge_base}:lake-manifest.json", f"{ctx.merge_base}:{ctx.library}").split()
     except subprocess.CalledProcessError:
         keys = None
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "leanmr" / "dot-notation"
@@ -1042,9 +1040,7 @@ def _scripts_with(directory: Path, names: list[str]) -> dict[str, str]:
     return found
 
 
-def _remote_lints(
-    ctx: Context, session: Path, procs: list[subprocess.Popen], lock: threading.Lock
-) -> dict[str, dict]:
+def _remote_lints(ctx: Context, session: Path, procs: list[subprocess.Popen], lock: threading.Lock) -> dict[str, dict]:
     """The style check and the environment linters run on the round's remote server, which has the build's outputs:
     `{"style": {"rc", "seconds", "output"}, "environment": ...}`. One that is missing has to run here."""
     env = {
@@ -1105,7 +1101,12 @@ def _remote_lints(
 def _lint_result(name: str, check: dict) -> tuple[bytes, bytes, float, Exception | None]:
     """A lint of the remote server in the form of one that ran here."""
     out, code = check["output"].encode(), check["rc"]
-    return out, b"", check["seconds"], subprocess.CalledProcessError(code, name, output=out, stderr=b"") if code else None
+    return (
+        out,
+        b"",
+        check["seconds"],
+        subprocess.CalledProcessError(code, name, output=out, stderr=b"") if code else None,
+    )
 
 
 PHASES = (

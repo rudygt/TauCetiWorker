@@ -33,6 +33,7 @@ from .shared_mathlib import lease_fds
 
 ENABLE = "TAUCETI_LEANMR"
 SESSION = "LEANMR_SESSION_DIR"
+VERIFIED = "LEANMR_VERIFIED"  # the trees `leanmr-verify` passed on in this round, for `git-safe-push`
 ROOT = "LEANMR_ROOT"
 NO_START = "LEANBOOST_SESSION_NO_START"
 CONFIG = "LEANBOOST_CONFIG"
@@ -315,16 +316,17 @@ def remote_ready(remote: dict[str, str], cwd: Path, env: dict, logdir: Path, log
     return True
 
 
-def _remote_lake(sessions: Path, env: dict, leanboost: dict[str, str]) -> Path | None:
-    """A directory with a `lake` that has the round's remote server compile `lake build <modules>` (`leanboost.lake`)
-    and passes everything else to the real one. For the agent's PATH only: the daemon needs the real `lake`.
+def _round_lake(sessions: Path, env: dict) -> Path | None:
+    """A directory with a `lake` that checks `lake build <modules>` in the round's session (`scripts/leanmr-lake`) and
+    passes everything else to the real one. For the agent's PATH only: the daemon needs the real `lake`.
 
     It takes its own directory off the PATH first: the worker's `lake` wrapper runs the next `lake` it finds there."""
     lake = shutil.which("lake", path=env.get("PATH"))
     if lake is None:
         return None
-    command = [sys.executable, "-m", "leanboost.lake", "--session-dir", str(sessions), "--lake", lake, "--"]
-    source = [f"{key}={value}" for key, value in leanboost.items()]
+    stand_in = Path(__file__).resolve().parent / "scripts" / "leanmr-lake"
+    if not stand_in.is_file():
+        stand_in = Path(__file__).resolve().parents[1] / "scripts" / "leanmr-lake"
     directory = sessions / "bin"
     directory.mkdir()
     script = directory / "lake"
@@ -333,8 +335,8 @@ def _remote_lake(sessions: Path, env: dict, leanboost: dict[str, str]) -> Path |
         "set -f; IFS=:; rest=\n"
         f'for dir in $PATH; do [ "$dir" = {shlex.quote(str(directory))} ] || rest=$rest${{rest:+:}}$dir; done\n'
         "unset IFS; set +f; PATH=$rest; export PATH\n"
-        'if [ "$1" = build ] && [ "$LEANBOOST_LAKE" != local ]; then\n'
-        f'  exec {shlex.join(["env", *source, *command])} "$@"\n'
+        'if [ "$1" = build ] && [ "$LEANMR_LAKE" != real ]; then\n'
+        f'  exec {shlex.join([sys.executable, str(stand_in), lake])} "$@"\n'
         "fi\n"
         f'exec {shlex.quote(lake)} "$@"\n'
     )
@@ -366,6 +368,8 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         yield lambda: view
         return
     sessions = _fresh_session_dir(Path(env["TAUCETI_VERIFY_STATE"]))
+    verified = Path(env["TAUCETI_VERIFY_STATE"]).resolve() / "leanmr-verified"
+    verified.unlink(missing_ok=True)
     daemon_log = logdir / "leanmr-session.log"
     if remote and not remote_ready(remote, cwd, {**env, **leanboost}, logdir, log):
         remote = {}
@@ -404,6 +408,8 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         )
 
     path = env.get("PATH")
+    if env.get("LEANMR_PUSH_GATE", "1") != "0":
+        env[VERIFIED] = str(verified)
 
     def leave():
         for key in (SESSION, ROOT, NO_START):
@@ -448,9 +454,10 @@ def session(cwd: Path, env: dict, prefix, logdir: Path, log=print):
         index_lemmas(joined, cwd, {**env, **leanboost}, logdir, log)
         if not remote and preload is None:
             _start_native_background(env, log)
-        if remote and (lake := _remote_lake(sessions, env, leanboost)):
+        if lake := _round_lake(sessions, env):
             env["PATH"] = f"{lake}{os.pathsep}{path}"
         yield agent_prefix
     finally:
         leave()
+        env.pop(VERIFIED, None)
         shutil.rmtree(sessions, ignore_errors=True)

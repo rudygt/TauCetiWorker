@@ -25,6 +25,7 @@ usage: dot_notation_scoped.py SCRIPTS CACHE MANIFEST_KEY LIBRARY_KEY [ADDED [REM
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import pathlib
@@ -82,7 +83,9 @@ def main(argv: list[str]) -> int:
 
     def whole_library():
         sources = {path: path.read_text(errors="ignore") for path in real_rglob(library, "*.lean")}
-        owned = lean_source.own_declaration_paths_parallel(sources, context)
+        collect = lean_source.own_declaration_paths_parallel
+        by_path = "sources" in inspect.signature(collect).parameters  # TauCetiTools before December 23, 2026
+        owned = collect(sources if by_path else sources.values(), context)
         if context is not None:
             # `save` keeps only the entries this run used; the Mathlib ones came from our cache.
             context.used["namespaces"].update(context.entries["namespaces"])

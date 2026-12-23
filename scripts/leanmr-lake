@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""`lake` inside a LeanMR round: `lake build MODULE ...` checks those modules in the round's warm session.
+
+usage: leanmr-lake REAL_LAKE [lake's arguments ...]
+
+The round puts this in front of `lake` on the agent's PATH. While a round goes on, only the diagnostics
+of a build are of use: a check gives them without building, and compiles just the edited imports. The
+real build is `leanmr-verify`'s, and `git-safe-push` asks for it. The output says that nothing was built.
+
+Everything else is the real `lake`: other commands, whole libraries, options and targets not known here,
+and any build with LEANMR_LAKE=real (the verification scripts set it).
+"""
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+IGNORED = {"-q", "--quiet", "-v", "--verbose", "--iofail", "--wfail", "--ansi", "--no-ansi"}
+MODULE = re.compile(r"[^\W\d][\w'!?]*(?:\.[^\W\d][\w'!?]*)+")
+
+
+def sources(args: list[str], root: Path) -> list[str] | None:
+    """The files of the modules `lake <args>` builds; None when that is not a build of named modules."""
+    if not args or args[0] != "build":
+        return None
+    files = []
+    for arg in args[1:]:
+        if arg in IGNORED:
+            continue
+        name = arg.removeprefix("+")
+        if name.endswith(".lean"):
+            name = name.removeprefix("./").removesuffix(".lean").replace("/", ".")
+        file = name.replace(".", "/") + ".lean"
+        if not MODULE.fullmatch(name) or not (root / file).is_file():
+            return None
+        files.append(file)
+    return list(dict.fromkeys(files)) or None
+
+
+def main(argv: list[str]) -> int:
+    lake, args = argv[0], argv[1:]
+    root = os.environ.get("LEANMR_ROOT")
+    here = root and Path(root).resolve() == Path.cwd().resolve()
+    files = sources(args, Path.cwd()) if here and os.environ.get("LEANMR_LAKE") != "real" else None
+    if files is None:
+        os.execv(lake, [lake, *args])
+    code = subprocess.call([sys.executable, str(Path(__file__).resolve().with_name("leanmr-check")), *files])
+    print(
+        f"lake build: checked {len(files)} module(s) with leanmr-check, {'with errors' if code else 'no errors'}; "
+        "nothing was built. leanmr-verify runs the real build after your last edit.",
+        flush=True,
+    )
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

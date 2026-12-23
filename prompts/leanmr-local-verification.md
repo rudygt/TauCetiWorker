@@ -56,9 +56,11 @@ with `warningAsError`. It applies the edits Lean spells out itself (unused simp 
 diffs), keeps them only if the re-check adds no diagnostic, and prints a `fixed:` line for each: re-read
 those lines before you edit near them. For an unknown identifier or constant it prints the closest
 Mathlib and Tau Ceti theorem names (`did you mean ...`).
-Without a live session it falls back to `lake build` on the same modules. When you change a
-statement, name or instance other modules use, run `lake build` on that module first, then check
-the modules that import it (`grep -rlE "import (all )?TauCeti.Topology.CompactOpen" TauCeti`).
+Do not run `lake build` while you work: a check compiles the edited files its file imports by itself,
+and `lake build <Module>` only runs `leanmr-check` on that file here. When you change a statement, name
+or instance other modules use, check that file, then the modules that import it
+(`grep -rlE "import (all )?TauCeti.Topology.CompactOpen" TauCeti`). The real build is part of the
+verification below.
 
 Before you write a declaration, and again when you review your diff for Mathlib and Tau Ceti
 duplicates, ask the lemma store whether the statement already exists:
@@ -71,7 +73,8 @@ and `open`s do not apply (pass `--open NAMESPACE`). `--name SUBSTRING` searches 
 no match is not proof of novelty, so still search by name and defining formula.
 
 After your last source edit, run the shared local verification once, synchronously. It is
-required before any push, however small the edit, and targeted builds never replace it:
+required before any push, however small the edit, and checks never replace it. The push helper refuses files it
+has not passed on, so run it on what you are going to commit, and again after any later edit:
 
 ```bash
 __LEANMR_VERIFY__ verify --policy __SCOPE_POLICY__
@@ -97,7 +100,7 @@ shorter tool timeout. Compiler capacity waits count toward wall time; do not imp
 timeout or start a second verification while the first is running. If a build or verification is
 stopped at the limit, run it again: Lake keeps what it built and phase receipts keep what passed. If Codex returns a session ID,
 wait on that session with write_stdin until it exits. If piping output, use `set -o pipefail`.
-After a failure, repair it with targeted builds and rerun the failing phase (`sources`, `axioms`,
+After a failure, repair it with targeted checks and rerun the failing phase (`sources`, `axioms`,
 `module-system`, `style`, `environment` or `shim-expiry`) as needed, then run the full
 verification once more before pushing. Repeat successful checks only if their inputs changed. Push work when it is ready: anything unpushed is
 discarded when the round ends.

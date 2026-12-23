@@ -5,12 +5,35 @@ Same arguments, output and resource signalling as `tauceti-local-checks`; anythi
 ordinary scoped `verify` runs the official check unchanged.
 """
 
+import contextlib
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
+
+def working_tree() -> str | None:
+    """The git tree of the checkout as it is on disk, with the new files under TauCeti/."""
+
+    def git(*args: str, **env: str) -> str:
+        done = subprocess.run(["git", *args], env={**os.environ, **env}, capture_output=True, text=True, check=True)
+        return done.stdout.strip()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="leanmr-tree-") as work:
+            index = Path(work) / "index"
+            index.write_bytes(Path(git("rev-parse", "--path-format=absolute", "--git-path", "index")).read_bytes())
+            git("add", "-u", ":/", GIT_INDEX_FILE=str(index))
+            git("add", "--", ":/TauCeti", GIT_INDEX_FILE=str(index))
+            return git("write-tree", GIT_INDEX_FILE=str(index))
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"leanmr-verify: cannot record what is verified ({error})", file=sys.stderr, flush=True)
+        return None
+
+
 if __name__ == "__main__":
+    os.environ["LEANMR_LAKE"] = "real"  # the round's own `lake` only checks
     directory = Path(__file__).resolve().parent
     for candidate in (directory, directory.parent / "tauceti_worker", directory.parent):
         if (candidate / "verification_resources.py").is_file():
@@ -27,9 +50,17 @@ if __name__ == "__main__":
         print(f"Verification deferred: {reason}; preserve work for the next round.", flush=True)
         raise SystemExit(75)
     defaults(os.environ)
+    # `git-safe-push` accepts the trees listed in this file. A run of one phase or of some modules is no full pass.
+    verified = os.environ.get("LEANMR_VERIFIED")
+    full = sys.argv[1:2] == ["verify"] and not any(a.startswith(("--modules", "--lint-modules")) for a in sys.argv)
+    before = working_tree() if verified and full else None
     with subprocess.Popen(
         [sys.executable, str(script), *sys.argv[1:]],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        bufsize=1,
     ) as child:
         for line in child.stdout:
             print(line, end="", flush=True)
@@ -38,5 +69,11 @@ if __name__ == "__main__":
         rc = child.wait()
     if rc == 0:
         clear_wait()
+        if before is not None:
+            if working_tree() == before:
+                with contextlib.suppress(OSError), open(verified, "a") as out:
+                    out.write(before + "\n")
+            else:
+                print("leanmr-verify: files changed while it ran; run it again before pushing", flush=True)
         raise SystemExit(0)
     raise SystemExit(75 if wait_reason() else rc)

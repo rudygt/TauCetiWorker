@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Shared local verification from the worker's pinned TauCetiTools installation."""
 
+import os
 import sys
 from pathlib import Path
 
 from tauceti_tools.templates import import_shared
 
 if __name__ == "__main__":
+    os.environ["LEANMR_LAKE"] = "real"  # a LeanMR round's own `lake` only checks
     directory = Path(__file__).resolve().parent
     for candidate in (directory, directory.parent / "tauceti_worker", directory.parent):
         if (candidate / "verification_resources.py").is_file():

@@ -667,7 +667,7 @@ class TestRemoteBuild(unittest.TestCase):
     """lake_build: a long build moves to the round's remote server; the verdict stays with the build here."""
 
     LAKE = """#!/bin/sh
-[ "$LEANBOOST_LAKE" = local ] || exit 99
+[ "$LEANMR_LAKE" = real ] || exit 99
 n=$(cat {tmp}/runs 2>/dev/null || echo 0); echo $((n + 1)) > {tmp}/runs
 if [ $n = 0 ] && [ -n "$SLOW" ]; then sleep 300 & echo $! > {tmp}/child; wait; fi
 exit ${{CODE:-0}}

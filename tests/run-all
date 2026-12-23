@@ -104,6 +104,7 @@ RUN_STDLIB=(
   leanmr_try_wrapper.py
   leanmr_roadmap.py
   leanmr_session.py
+  leanmr_push_gate.py
   native_mathlib.py
   leanmr_prs.py
   canonical_store.py

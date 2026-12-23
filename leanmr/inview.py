@@ -15,8 +15,11 @@ from tauceti_worker.paths import HERE, user_data_root
 
 # The shared-Mathlib build key hashes $LEAN, so a fork at another path would publish its own
 # full Mathlib entry. Reuse the installed worker's wrapper path to share its entry.
-INSTALLED_LEAN = (
-    Path.home() / ".local/share/uv/tools/tauceti/lib/python3.14/site-packages/tauceti_worker/scripts/tauceti-lean"
+INSTALLED_LEAN = next(
+    (Path.home() / ".local/share/uv/tools/tauceti/lib").glob(
+        "python3.*/site-packages/tauceti_worker/scripts/tauceti-lean"
+    ),
+    HERE / "scripts" / "tauceti-lean",
 )
 
 
@@ -34,7 +37,7 @@ def agent_env(worker: str) -> dict:
         LAKE_ARTIFACT_CACHE="1",
         LAKE_RESTORE_ARTIFACTS="1",
         LAKE_OVERRIDE_LEAN="true",
-        LEAN=str(INSTALLED_LEAN if INSTALLED_LEAN.exists() else HERE / "scripts" / "tauceti-lean"),
+        LEAN=str(INSTALLED_LEAN),
         LEAN_NUM_THREADS="4",
         RAYON_NUM_THREADS="1",
         TAUCETI_VERIFY_PYTHON=sys.executable,

@@ -151,6 +151,7 @@ def main() -> int:
     ):
         remote = Path(tmp) / "remote.git"
         subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        shutil.copy(checkout / ".git/objects/info/alternates", remote / "objects/info")  # it has the history already
         for key in [k for k in env if k.startswith(("TAUCETI_PUSH_", "TAUCETI_CLAIM_"))]:
             del env[key]
         env["TAUCETI_PUSH_REMOTE"] = str(remote)

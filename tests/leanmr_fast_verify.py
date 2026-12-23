@@ -890,6 +890,16 @@ def session_rpc(session, req, timeout):
         self.assertLess({"style", "environment"}, set(self.verify()[2]))
         self.assertFalse((self.tmp / "asked.json").exists())
 
+    def test_only_the_lint_without_a_verdict_runs_here(self) -> None:
+        for rc in (None, 75, 127):
+            self.reply(style=(0, "style there\n"), environment=(rc, "no lean\n"))
+            code, out, ran = self.verify()
+            self.assertEqual(code, 0, out)
+            self.assertIn("environment", ran)
+            self.assertNotIn("style", ran)
+            self.assertIn("style there", out)
+            self.assertIn("environment here", out)
+
     def test_a_failure_here_stops_the_lints_there(self) -> None:
         (self.tmp / "slow").write_text("")
         began = time.monotonic()

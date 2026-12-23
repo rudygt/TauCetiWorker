@@ -52,7 +52,8 @@ GRAPH_CACHE_ENTRIES = 4
 # How long a build may run here before the round's remote server gets it.
 REMOTE_AFTER_SECONDS = 0.0
 REMOTE_BUILD_SECONDS = 7200.0
-REMOTE_LINT_SECONDS = 1800.0
+REMOTE_LINT_SECONDS = 1800.0  # with the wait for the server's other builds
+REMOTE_CHECK_SECONDS = 300.0  # of one lint there
 
 
 def run_official(argv: list[str]) -> None:
@@ -1019,6 +1020,10 @@ def _environment_captured(ctx: Context, procs: list[subprocess.Popen], lock: thr
     )
 
 
+# A lint that did not run: stopped, `local_lint.py`'s own error, or a program that is missing.
+NO_VERDICT = (None, 75, 126, 127)
+
+
 def _scripts_with(directory: Path, names: list[str]) -> dict[str, str]:
     """The scripts `names` and those they use, with their text: every file of the directory that
     a shell or Python one of them mentions outside a comment line."""
@@ -1039,9 +1044,9 @@ def _scripts_with(directory: Path, names: list[str]) -> dict[str, str]:
 
 def _remote_lints(
     ctx: Context, session: Path, procs: list[subprocess.Popen], lock: threading.Lock
-) -> dict[str, dict] | None:
+) -> dict[str, dict]:
     """The style check and the environment linters run on the round's remote server, which has the build's outputs:
-    `{"style": {"rc", "seconds", "output"}, "environment": ...}`. None when they have to run here."""
+    `{"style": {"rc", "seconds", "output"}, "environment": ...}`. One that is missing has to run here."""
     env = {
         "TAUCETI_PROJECT_ROOT": "{root}",
         "TAUCETI_TRUSTED_SCRIPTS": "{scripts}",
@@ -1064,7 +1069,10 @@ def _remote_lints(
             "timeout": REMOTE_LINT_SECONDS,
             "checks": {
                 "scripts": scripts,
-                "commands": [{"name": name, "argv": argv, "env": env} for name, argv in commands.items()],
+                "commands": [
+                    {"name": name, "argv": argv, "env": env, "timeout": REMOTE_CHECK_SECONDS}
+                    for name, argv in commands.items()
+                ],
             },
         }
         command = [sys.executable, str(HERE / "remote_checks.py"), str(session), str(REMOTE_LINT_SECONDS + 300)]
@@ -1082,9 +1090,15 @@ def _remote_lints(
             raise ValueError(reply.get("error") or "the build there failed")
     except (OSError, ValueError, KeyError) as exc:
         print(f"leanmr-verify: no lint on the remote server ({exc}); running it here", flush=True)
-        return None
-    seconds = time.monotonic() - began
-    print(f"leanmr-verify: style and environment linters ran on the remote server in {seconds:.1f}s", flush=True)
+        return {}
+    for name, check in list(checks.items()):
+        if check["rc"] in NO_VERDICT:
+            why = check.get("error") or f"exit {check['rc']}: {check['output'].strip()[-300:]}"
+            print(f"leanmr-verify: no {name} lint on the remote server ({why}); running it here", flush=True)
+            del checks[name]
+    if checks:
+        seconds = time.monotonic() - began
+        print(f"leanmr-verify: {' and '.join(checks)} lint ran on the remote server in {seconds:.1f}s", flush=True)
     return checks
 
 
@@ -1171,11 +1185,10 @@ def verify(ctx: Context) -> int:
                         timings.append(f"{name} {time.monotonic() - began:.1f}")
                     if name == "build" and remote is not None:
                         lint_fut = pool.submit(_remote_lints, ctx, remote, procs, procs_lock)
-                lints = lint_fut.result() if lint_fut is not None else None
-                env_fut = None
-                if lints is None:
-                    style_fut = style_fut or pool.submit(timed_captured, _style_captured)
-                    env_fut = pool.submit(timed_captured, _environment_captured)
+                lints = lint_fut.result() if lint_fut is not None else {}
+                if style_fut is None and "style" not in lints:
+                    style_fut = pool.submit(timed_captured, _style_captured)
+                env_fut = pool.submit(timed_captured, _environment_captured) if "environment" not in lints else None
             except BaseException:
                 terminate_background()
                 raise

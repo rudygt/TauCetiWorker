@@ -6,6 +6,8 @@ ordinary scoped `verify` runs the official check unchanged.
 """
 
 import contextlib
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -32,6 +34,28 @@ def working_tree() -> str | None:
         return None
 
 
+def merge_base() -> str | None:
+    """Where the branch left the main branch: `verify` checks what changed since then."""
+    done = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], capture_output=True, text=True)
+    return done.stdout.strip() or None
+
+
+def passed_before(verified: str, key: str) -> tuple[str, str] | None:
+    """The verdict and the output file of a full pass on the same files, base and options in this round."""
+    if os.environ.get("LEANMR_VERIFY_REUSE", "1") == "0":
+        return None
+    try:
+        for line in Path(verified).read_text().splitlines():
+            word, _, rest = line.partition(" ")
+            if word == "pass":
+                entry = json.loads(rest)
+                if entry["key"] == key:
+                    return entry["verdict"], entry["output"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
 if __name__ == "__main__":
     os.environ["LEANMR_LAKE"] = "real"  # the round's own `lake` only checks
     directory = Path(__file__).resolve().parent
@@ -54,16 +78,41 @@ if __name__ == "__main__":
     verified = os.environ.get("LEANMR_VERIFIED")
     full = sys.argv[1:2] == ["verify"] and not any(a.startswith(("--modules", "--lint-modules")) for a in sys.argv)
     before = working_tree() if verified and full else None
-    with subprocess.Popen(
-        [sys.executable, str(script), *sys.argv[1:]],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        bufsize=1,
-    ) as child:
+    base = merge_base() if before else None
+    key = output = None
+    if before and base:
+        options = [os.environ.get(name, "") for name in ("TAUCETI_VERIFY_BASE", "TAUCETI_VERIFY_POLICY")]
+        key = hashlib.sha256(json.dumps([before, base, sys.argv[1:], options]).encode()).hexdigest()
+        if found := passed_before(verified, key):
+            print(
+                f"{found[0]}\nleanmr-verify: that was the run before on exactly these files; nothing ran again. "
+                f"Its full output: {found[1]}",
+                flush=True,
+            )
+            raise SystemExit(0)
+        output = Path(f"{verified}-{key[:12]}.log")
+    verdict = ""
+    try:
+        copy = output.open("w") if output else open(os.devnull, "w")
+    except OSError:
+        copy, key = open(os.devnull, "w"), None
+    with (
+        copy,
+        subprocess.Popen(
+            [sys.executable, str(script), *sys.argv[1:]],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            bufsize=1,
+        ) as child,
+    ):
         for line in child.stdout:
             print(line, end="", flush=True)
+            with contextlib.suppress(OSError):
+                copy.write(line)
+            if line.startswith("leanmr-verify: PASS"):
+                verdict = line.rstrip()
             if RESOURCE_ERROR.search(line):
                 record_wait("build tool could not create threads; host resource exhaustion")
         rc = child.wait()
@@ -73,6 +122,8 @@ if __name__ == "__main__":
             if working_tree() == before:
                 with contextlib.suppress(OSError), open(verified, "a") as out:
                     out.write(before + "\n")
+                    if key and verdict:
+                        out.write("pass " + json.dumps({"key": key, "verdict": verdict, "output": str(output)}) + "\n")
             else:
                 print("leanmr-verify: files changed while it ran; run it again before pushing", flush=True)
         raise SystemExit(0)

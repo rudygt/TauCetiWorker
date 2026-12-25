@@ -31,7 +31,11 @@ class PushGate(unittest.TestCase):
             "import os, subprocess, sys\n"
             "assert os.environ['LEANMR_LAKE'] == 'real'\n"
             "subprocess.run(os.environ.get('MEANWHILE', 'true'), shell=True, check=True)\n"
-            "sys.exit(int(os.environ.get('CODE', '0')))\n"
+            "open(os.environ['TAUCETI_VERIFY_STATE'] + '/runs', 'a').write('x')\n"
+            "print('scope: scoped')\n"
+            "code = int(os.environ.get('CODE', '0'))\n"
+            "print('leanmr-verify: ' + ('FAIL' if code else 'PASS in 9.0s; 1 changed module(s)'))\n"
+            "sys.exit(code)\n"
         )
         self.work = self.tmp / "work"
         subprocess.run(["git", "init", "-q", "--bare", str(self.tmp / "origin")], check=True)
@@ -96,6 +100,45 @@ class PushGate(unittest.TestCase):
         self.git("add", ".")
         self.commit()
         self.assertEqual(self.push().returncode, 0)
+
+    def test_the_same_files_are_not_verified_twice(self):
+        runs = lambda: len((self.tmp / "runs").read_text())  # noqa: E731
+        self.git("fetch", "-q", "origin", "topic:refs/remotes/origin/main")
+        self.write("A", "two")
+        self.verify(CODE="1")
+        self.verify()
+        self.assertEqual(runs(), 2)  # a failure is no pass
+        self.commit("-a")  # the same files, now committed
+        again = self.verify()
+        self.assertEqual((again.returncode, runs()), (0, 2), again.stderr)
+        self.assertIn("leanmr-verify: PASS in 9.0s", again.stdout)
+        self.assertIn("nothing ran again", again.stdout)
+        self.assertIn("scope: scoped", Path(again.stdout.split("full output: ")[1].strip()).read_text())
+        self.assertEqual(self.push().returncode, 0)
+        self.verify(LEANMR_VERIFY_REUSE="0")
+        self.assertEqual(runs(), 3)
+        self.verify("verify", "--policy", "bump")
+        self.assertEqual(runs(), 4)
+        self.verify("style")
+        self.assertEqual(runs(), 5)
+        self.write("A", "three")
+        self.verify()
+        self.assertEqual(runs(), 6)
+        self.git("checkout", "-q", "--", ".")
+        self.assertEqual(self.verify().returncode, 0)  # back to what passed
+        self.assertEqual(runs(), 6)
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")  # the changes are now others than before
+        self.verify()
+        self.assertEqual(runs(), 7)
+
+    def test_a_pass_whose_files_changed_meanwhile_is_not_reused(self):
+        self.git("fetch", "-q", "origin", "topic:refs/remotes/origin/main")
+        self.write("A", "two")
+        self.verify(MEANWHILE="echo three > TauCeti/A.lean")
+        self.verify()
+        self.write("A", "two")
+        self.verify()
+        self.assertEqual(len((self.tmp / "runs").read_text()), 3)
 
     def test_other_files_are_refused(self):
         self.write("A", "two")

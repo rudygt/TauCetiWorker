@@ -5,6 +5,7 @@ import _isolated_state  # noqa: F401  (first: see tests/_isolated_state.py)
 
 # isort: split
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -178,6 +179,122 @@ class TestFastVerify(unittest.TestCase):
         self.assertEqual(ctx.build_waves, 3)
         for _, env in calls:
             self.assertNotIn("LAKE_ARTIFACT_CACHE", env)
+
+    def _probe_project(self, edges: dict, changed: set, *, known: tuple = ()) -> list[list[str]]:
+        """The waves of a build after TauCeti.A changed; `changed` modules get another interface when rebuilt.
+
+        A stand-in for Lake with real hashes: a module's input hash covers what its imports show it."""
+        tmp = Path(tempfile.mkdtemp(prefix="test-fv-probes-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        rev_dir = tmp / "lake_cache/revisions/TauCeti"
+        rev_dir.mkdir(parents=True)
+        names = list(edges)
+        subprocess.run(["git", "init", "-q", str(tmp)], check=True)
+        for mod in names:
+            path = tmp / (mod.replace(".", "/") + ".lean")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("module\n" + self.extra_header)
+        subprocess.run(["git", "-C", str(tmp), "add", "."], check=True)
+
+        def outputs(mod: str, new: bool) -> tuple[str, str]:
+            """What importers see, and what `import all` sees, of the published or the changed module."""
+            return (
+                f"{mod}-{'new' if new and mod in changed else 'old'}",
+                f"{mod}-{'new' if new and (mod in changed or mod + '!' in changed) else 'old'}",
+            )
+
+        def digest(mod: str, new: bool) -> str:
+            prop, priv, alls = edges[mod]
+            parts, todo, seen = [str(new and mod == "TauCeti.A")], [*prop, *priv], set()
+            while todo:  # public imports are seen through
+                dep = todo.pop()
+                if dep not in seen:
+                    seen.add(dep)
+                    parts.append(outputs(dep, new)[0])
+                    todo += edges[dep][0]
+            return hashlib.sha256("|".join(sorted(parts) + [outputs(d, new)[1] for d in alls]).encode()).hexdigest()[
+                :16
+            ]
+
+        def write_trace(mod: str, new: bool) -> None:
+            path = tmp / ".lake/build/lib/lean" / (mod.replace(".", "/") + ".trace")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            public, private = outputs(mod, new)
+            row = {"depHash": digest(mod, new), "outputs": {"o": [public, public, private], "rs": public, "r": public}}
+            if digest(mod, new) != digest(mod, False):
+                row["inputs"] = []  # compiled here
+            path.write_text(json.dumps(row))
+
+        (rev_dir / "main.jsonl").write_text(
+            '"2026-03-17"\n' + "".join(json.dumps([digest(m, False), "0" * 16 + ".ltar"]) + "\n" for m in names)
+        )
+        for mod in ("TauCeti.A", *known):
+            write_trace(mod, False)
+        ctx = fast_verify.Context(
+            root=tmp,
+            policy="ordinary",
+            selected={"modules": ["TauCeti.A"], "changed": ["TauCeti/A.lean"], "merge_base": "deadbeef"},
+            official=SimpleNamespace(LEAN_ROOT="TauCeti"),
+            env={"LAKE_CACHE_DIR": str(tmp / "lake_cache"), "LEANMR_VERIFY_INERT_CUTOFF": "off"},
+            work=tmp,
+        )
+        ctx.__dict__["base_paths"] = frozenset(m.replace(".", "/") + ".lean" for m in names)
+        ctx.__dict__["base_graph_edges"] = edges
+        waves: list[list[str]] = []
+
+        def lake(_ctx, targets, _env):
+            waves.append([t.removeprefix("+").removeprefix("TauCeti.") for t in targets])
+            for target in targets:
+                write_trace(target.removeprefix("+"), True)
+
+        with patch.object(fast_verify, "lake_build", side_effect=lake):
+            fast_verify.build(ctx)
+        self.assertEqual(ctx.build_waves, len(waves))
+        built = {f"TauCeti.{m}" for wave in waves for m in wave}
+        affected = {m for m in names if digest(m, True) != digest(m, False)}
+        self.assertLessEqual(affected, built)  # whatever is skipped, CI has with exactly these inputs
+        return waves
+
+    extra_header = ""
+
+    @staticmethod
+    def _edges(**modules: str) -> dict:
+        """`X="pB cC aD"`: X imports B publicly, C privately, and all of D."""
+        graph = {}
+        for mod, imports in modules.items():
+            entry = [[], [], []]
+            for item in imports.split():
+                name = "TauCeti." + item[1:]
+                entry[{"p": 0, "c": 1, "a": 2}[item[0]]].append(name)
+                if item[0] == "a":
+                    entry[0].append(name)
+            graph["TauCeti." + mod] = entry
+        return graph
+
+    def test_a_few_probes_replace_the_importers_of_unchanged_modules(self) -> None:
+        many = {f"N{i:02}": "pC pD" for i in range(20)} | {f"M{i:02}": f"pN{i:02}" for i in range(20)}
+        edges = self._edges(A="", B="pA", C="cB", D="cB", **many)
+        waves = self._probe_project(edges, {"TauCeti.A"})
+        self.assertEqual(waves, [["A"], ["B", "C", "D"], ["N19"]])  # one module that imports both
+
+    def test_a_changed_module_is_followed_through_its_probe(self) -> None:
+        edges = self._edges(A="", B="pA", C="cB", D="cB", N="pC", O="pN", P="cO", Q="cD", R="pQ")
+        waves = self._probe_project(edges, {"TauCeti.A", "TauCeti.C"})
+        self.assertEqual(waves[:3], [["A"], ["B", "C", "D"], ["N", "Q"]])
+        self.assertEqual(sorted({m for w in waves[3:] for m in w}), ["N", "O", "P"])  # not R
+
+    def test_import_all_needs_a_probe_of_its_own_kind(self) -> None:
+        edges = self._edges(A="", B="pA", C="cB", N="pC", Z="aC", Y="pZ")
+        self.assertEqual(self._probe_project(edges, {"TauCeti.A"})[2:], [["Z"]])
+        waves = self._probe_project(edges, {"TauCeti.A", "TauCeti.C!"})  # only what `import all` sees changed
+        self.assertEqual(waves[2], ["Z"])
+        self.assertIn("Y", waves[3])
+
+    def test_no_probe_when_the_old_outputs_are_known_or_meta_imports_exist(self) -> None:
+        edges = self._edges(A="", B="pA", C="cB", N="pC", O="pN")
+        self.assertEqual(self._probe_project(edges, {"TauCeti.A"}, known=("TauCeti.C",)), [["A"], ["B", "C"]])
+        self.extra_header = "public meta import TauCeti.B\n"
+        self.assertEqual(self._probe_project(edges, {"TauCeti.A"})[2:], [["N", "O"]])
 
     def _git_project(self) -> Path:
         tmp = Path(tempfile.mkdtemp(prefix="test-fv-deleted-"))

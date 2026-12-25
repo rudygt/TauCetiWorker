@@ -527,6 +527,46 @@ def _expand_wave(
     return pub_wave, boundary
 
 
+def _probes(
+    ctx: Context,
+    unknown: set[str],
+    already: set[str],
+    prop_imp: dict[str, list[str]],
+    priv_imp: dict[str, list[str]],
+    all_imp: dict[str, list[str]],
+) -> dict[str, set[str]]:
+    """A few direct importers that together show whether `unknown` modules changed, each with those it shows it for.
+
+    CI's outputs of the `unknown` modules were not in this checkout, so there is nothing to compare the rebuilt ones
+    with. But Lake takes an importer from CI's cache only when the hash of all its inputs is one CI had, and what an
+    importer sees of the module is one of them: one importer from CI's cache settles it, and the others with all that
+    imports them need not even be unpacked. `import all` sees more than other imports, so where a module has such
+    importers only they count. A `meta import` sees the compiled code too, which the import graph does not tell
+    apart: with one in the library there are no probes.
+    """
+    pattern = rf"^(public )?meta import (all )?{re.escape(ctx.official.LEAN_ROOT)}([.]|$)"
+    command = ["git", "grep", "-qE", pattern, "--", ctx.library]
+    try:
+        if subprocess.call(command, cwd=ctx.root, stderr=subprocess.DEVNULL) != 1:
+            return {}  # there are some, or git cannot tell
+    except OSError:
+        return {}
+    shows: dict[str, set[str]] = {}
+    for mod in unknown:
+        candidates = [imp for imp in all_imp.get(mod, ()) if imp not in already] or [
+            imp for imp in (*prop_imp.get(mod, ()), *priv_imp.get(mod, ())) if imp not in already
+        ]
+        for imp in candidates:
+            shows.setdefault(imp, set()).add(mod)
+    left = set().union(*shows.values()) if shows else set()
+    chosen: dict[str, set[str]] = {}
+    while left:
+        best = max(shows, key=lambda imp: (len(shows[imp] & left), imp))
+        chosen[best] = shows[best]
+        left -= shows[best]
+    return chosen
+
+
 def _kill_switch_homes() -> list[str]:
     """The operator's login home (from the password database) and the current HOME."""
     homes = [os.path.expanduser("~")]
@@ -800,15 +840,36 @@ def build(ctx: Context) -> None:
         already.update(wave)
         changed_pub = set()
         changed_full = set()
+        unknown: set[str] = set()
         for mod in boundary:
             is_ci, pub_sig, full_sig = _trace_signatures(ctx.root, mod, ci_hashes)
             if is_ci:
                 continue  # Lake restored directly from CI cache without compiling
             prev = pre_bnd.get(mod)
-            if prev is None or pub_sig != prev[0]:
+            if prev is None:
+                unknown.add(mod)
+                continue
+            if pub_sig != prev[0]:
                 changed_pub.add(mod)
-            if prev is None or full_sig != prev[1]:
+            if full_sig != prev[1]:
                 changed_full.add(mod)
+        if unknown:
+            probes = _probes(ctx, unknown, already, prop_imp, priv_imp, all_imp)
+            if probes:
+                print(
+                    f"leanmr-verify: {len(probes)} module(s) show whether {len(unknown)} rebuilt one(s) changed for "
+                    "their importers",
+                    flush=True,
+                )
+                run_lake(sorted(probes))
+                waves += 1
+                same = {probe for probe in probes if _trace_signatures(ctx.root, probe, ci_hashes)[0]}
+                # A probe that is not CI's goes into the next wave: its own importers have to follow it.
+                already.update(same)
+                for probe in same:
+                    unknown -= probes[probe]
+            changed_pub |= unknown
+            changed_full |= unknown
 
     ctx.build_scope = len(already)
     ctx.build_waves = waves

@@ -509,6 +509,104 @@ class TestFastVerify(unittest.TestCase):
         self.assertEqual((third.returncode, drop(third.stdout)), (1, drop(official.stdout)), third.stderr)
         self.assertEqual(entries(), context)
 
+    def test_ownership_at_a_merge_base_reads_only_sources_new_to_this_machine(self) -> None:
+        import tauceti_tools
+
+        SCRIPTS = Path(tauceti_tools.__file__).parent / "assets/scripts"
+        tmp = Path(tempfile.mkdtemp(prefix="test-fv-dot-blobs-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def git(*args) -> str:
+            who = ("-c", "user.name=t", "-c", "user.email=t@example.org", "-c", "core.autocrlf=false")
+            return subprocess.check_output(["git", *who, "-C", str(tmp), *args], text=True).strip()
+
+        def write(path: str, text: str) -> None:
+            (tmp / path).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / path).write_bytes(text.encode())
+
+        def owns(name: str) -> str:
+            return f"module\nnamespace TauCeti\nstructure {name} : Type where\nend TauCeti\n"
+
+        use = "module\nnamespace TauCeti\ntheorem Foo.bar (x : Foo) : True := trivial\nend TauCeti\n"
+        git("init", "-q")
+        write("Mathlib/Foo.lean", "namespace Foo\nend Foo\n")
+        write("TauCeti/A.lean", "module\n")
+        write("TauCeti/B.lean", owns("Bar"))
+        write("TauCeti/Sub/Ünï.lean", owns("Foo").replace("\n", "\r\n"))
+        for i in range(260):  # enough for the worker processes
+            write(f"TauCeti/Many/M{i}.lean", owns(f"M{i}"))
+        write("TauCeti/note.txt", "structure Not : Type where\n")
+        (tmp / "mods.txt").write_text("TauCeti.A\n")
+        (tmp / "baseline.txt").write_text("")
+        git("add", "TauCeti")
+        git("commit", "-qm", "one")
+        cache = tmp / "cache"
+
+        def lint(tree: str, *changes: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [
+                    *map(str, (sys.executable, ROOT / "leanmr/dot_notation_scoped.py", SCRIPTS, cache, "m", tree)),
+                    *changes,
+                    *("--", "--baseline", str(tmp / "baseline.txt"), "--mathlib-root", str(tmp / "Mathlib")),
+                    *("--source-root", str(tmp / "TauCeti"), "--context-cache", str(tmp / "context.json")),
+                    *("--only-modules", str(tmp / "mods.txt"), "--base-source-root", str(tmp / "TauCeti")),
+                ],
+                capture_output=True,
+                text=True,
+            )
+
+        def ownership(tree: str) -> set:
+            (path,) = cache.glob(f"ownership-*-{tree}.json")
+            return {".".join(parts) for parts in json.loads(path.read_text())}
+
+        one = git("rev-parse", "HEAD:TauCeti")
+        write("TauCeti/A.lean", use + owns("New"))
+        done = lint(one, json.dumps([["TauCeti", "New"]]))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)  # Foo is owned by the CRLF source
+        self.assertIn("263 of 263 sources at the merge base were new here, 263 parsed", done.stdout)
+        many = {f"TauCeti.M{i}" for i in range(260)}
+        # Kept although the change adds ownership, and without what it adds.
+        self.assertEqual(ownership(one), {"TauCeti.Bar", "TauCeti.Foo", *many})
+
+        # Another base: only the source that differs is read. Back at the first one nothing is.
+        git("rm", "-q", "--cached", "TauCeti/Sub/Ünï.lean")
+        (tmp / "TauCeti/Sub/Ünï.lean").unlink()
+        write("TauCeti/B.lean", owns("Other"))
+        git("add", "TauCeti/B.lean")
+        git("commit", "-qm", "two")
+        two = git("rev-parse", "HEAD:TauCeti")
+        done = lint(two)
+        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+        self.assertIn("TauCeti.Foo.bar", done.stdout)
+        self.assertIn("1 of 262 sources at the merge base were new here, 1 parsed", done.stdout)
+        self.assertEqual(ownership(two), {"TauCeti.Other", *many})
+        (cache / next(cache.glob(f"ownership-*-{one}.json")).name).unlink()
+        self.assertIn("0 of 263 sources at the merge base were new here, 0 parsed", lint(one).stdout)
+
+        # What the lint's own context knows is not parsed again.
+        blobs = next(cache.glob("blobs-*.json"))
+        parser = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "import lean_source, pathlib; print(lean_source.ParsingContext(pathlib.Path('x')).parser)",
+            ],
+            cwd=SCRIPTS,
+            text=True,
+        ).strip()
+        digest = hashlib.sha256(owns("Bar").encode()).hexdigest()
+        entries = {"namespaces": {}, "ownership": {digest: [["TauCeti", "Seen"]]}}
+        (tmp / "context.json").write_text(json.dumps({"version": 1, "parser": parser, "entries": entries}))
+        blobs.unlink()
+        next(cache.glob(f"ownership-*-{one}.json")).unlink()
+        self.assertIn("263 of 263 sources at the merge base were new here, 262 parsed", lint(one).stdout)
+        self.assertEqual(ownership(one), {"TauCeti.Seen", "TauCeti.Foo", *many})
+
+        # A tree git does not know: every source is read, as before.
+        done = lint("0" * 40)
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("reading every source", done.stderr)
+
     def test_added_ownership_checks_only_the_changed_files_and_agrees_with_the_full_lint(self) -> None:
         import tauceti_tools
 

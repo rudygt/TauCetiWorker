@@ -40,6 +40,12 @@ def merge_base() -> str | None:
     return done.stdout.strip() or None
 
 
+def merge_in_progress() -> bool:
+    """A merge was started and not committed: HEAD, and so the merge base, is still the one from before it."""
+    done = subprocess.run(["git", "rev-parse", "--quiet", "--verify", "MERGE_HEAD"], capture_output=True)
+    return done.returncode == 0
+
+
 def passed_before(verified: str, key: str) -> tuple[str, str] | None:
     """The verdict and the output file of a full pass on the same files, base and options in this round."""
     if os.environ.get("LEANMR_VERIFY_REUSE", "1") == "0":
@@ -77,6 +83,14 @@ if __name__ == "__main__":
     # `git-safe-push` accepts the trees listed in this file. A run of one phase or of some modules is no full pass.
     verified = os.environ.get("LEANMR_VERIFIED")
     full = sys.argv[1:2] == ["verify"] and not any(a.startswith(("--modules", "--lint-modules")) for a in sys.argv)
+    if full and merge_in_progress():
+        print(
+            "leanmr-verify: FAIL (nothing ran): the merge is not committed yet, so all that the other branch changed "
+            "would count as this change. Resolve what is left of it, commit it locally (`git commit --no-edit`; that "
+            "pushes nothing), then run this again.",
+            flush=True,
+        )
+        raise SystemExit(1)
     before = working_tree() if verified and full else None
     base = merge_base() if before else None
     key = output = None

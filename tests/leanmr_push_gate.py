@@ -131,6 +131,27 @@ class PushGate(unittest.TestCase):
         self.verify()
         self.assertEqual(runs(), 7)
 
+    def test_an_uncommitted_merge_is_not_verified(self):
+        runs = lambda: len((self.tmp / "runs").read_text()) if (self.tmp / "runs").exists() else 0  # noqa: E731
+        self.git("checkout", "-q", "-b", "other")
+        self.write("B", "theirs")
+        self.git("add", ".")
+        self.commit()
+        self.git("checkout", "-q", "topic")
+        self.write("A", "two")
+        self.commit("-a")
+        self.git("merge", "-q", "--no-commit", "--no-ff", "other")
+        done = self.verify()
+        self.assertEqual((done.returncode, runs()), (1, 0), done.stderr)
+        self.assertIn("the merge is not committed yet", done.stdout)
+        self.refused(self.push())
+        self.verify("style")  # one phase, as asked for
+        self.assertEqual(runs(), 1)
+        self.git("commit", "-q", "--no-edit")
+        self.assertEqual(self.verify().returncode, 0)
+        self.assertEqual(runs(), 2)
+        self.assertEqual(self.push().returncode, 0)
+
     def test_a_pass_whose_files_changed_meanwhile_is_not_reused(self):
         self.git("fetch", "-q", "origin", "topic:refs/remotes/origin/main")
         self.write("A", "two")
